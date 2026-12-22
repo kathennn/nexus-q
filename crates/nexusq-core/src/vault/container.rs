@@ -3473,8 +3473,8 @@ impl Session {
                     // invalidates the durable lock or returns a session.
                     #[cfg(test)]
                     if test_hooks::fail_session_ended() {
-                        // Arm a real partial-write/sync failure inside
-                        // the segment save performed by this append.
+                        // Arm the simulated sync failure inside the
+                        // segment save performed by this append.
                         crate::storage::audit_segment::test_hooks::fail_next_save_sync();
                     }
                     let _ = self.append_locked(
@@ -6575,8 +6575,12 @@ mod tests {
         session
             .generate_key(Algorithm::Ed25519, Purpose::Sign)
             .unwrap();
-        // Real fault injection: partial temp write + sync failure inside
-        // the SessionEnded segment save, after VaultLocked persisted.
+        // Fault injection at the sync_all call site of the
+        // SessionEnded segment save, after VaultLocked persisted: the
+        // temp segment is fully written, then the sync step returns an
+        // injected error instead of calling sync_all. This simulates
+        // the error path of a sync failure; it is not a real
+        // filesystem sync failure.
         test_hooks::set_fail_session_ended(true);
         let vault = session.lock().unwrap();
         // No orphan temp segment is left visible in the audit directory.

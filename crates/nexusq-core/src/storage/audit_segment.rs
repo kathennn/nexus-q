@@ -470,20 +470,7 @@ impl AuditSegment {
         let path = path.as_ref();
         let bytes = self.to_bytes()?;
         let (tmp, mut file) = create_unique_temp_file(path)?;
-        #[cfg(test)]
-        if test_hooks::take_fail_next_save_sync() {
-            // Fault injection: a partial temp write followed by a sync
-            // failure. The visible segment must remain the old complete
-            // file; the temp is cleaned up exactly as on a real error.
-            let partial = bytes.len() / 2;
-            let _ = file.write_all(&bytes[..partial]);
-            drop(file);
-            let _ = fs::remove_file(&tmp);
-            return Err(DbError::Io(std::io::Error::other(
-                "injected audit segment sync failure",
-            )));
-        }
-        if let Err(error) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
+        if let Err(error) = file.write_all(&bytes).and_then(|()| sync_temp_file(&file)) {
             drop(file);
             let _ = fs::remove_file(&tmp);
             return Err(DbError::Io(error));
@@ -519,6 +506,22 @@ fn authenticate_segment(key: &[u8; HASH_LEN], data: &[u8]) -> [u8; HASH_LEN] {
     }
     outer.update(inner_hash);
     outer.finalize().into()
+}
+
+/// Syncs the temp segment file before it is renamed over the visible
+/// segment. Split out so tests can inject a failure at exactly this
+/// call site: the injected error replaces the `sync_all` result, it
+/// is not a real filesystem sync failure (the temp file was fully
+/// written and is then cleaned up by the caller's error path, exactly
+/// as for a genuine `sync_all` error).
+fn sync_temp_file(file: &fs::File) -> std::io::Result<()> {
+    #[cfg(test)]
+    if test_hooks::take_fail_next_save_sync() {
+        return Err(std::io::Error::other(
+            "injected audit segment sync failure (simulated at the sync_all call site)",
+        ));
+    }
+    file.sync_all()
 }
 
 fn create_unique_temp_file(path: &Path) -> Result<(PathBuf, fs::File), DbError> {

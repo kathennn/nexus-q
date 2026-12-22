@@ -435,7 +435,13 @@ is durable while the vault still names the old sink.
 
 Inter-process coordination is **cooperative and advisory**: stable
 lock sidecars (`<vault>.lock`, `<audit_dir>/.audit.lock`, never
-deleted or renamed by cooperative code, symlink sidecars rejected)
+deleted or renamed by cooperative code; opened no-follow —
+`O_NOFOLLOW` on Unix, `FILE_FLAG_OPEN_REPARSE_POINT` plus a reparse
+attribute check on Windows — with the opened descriptor verified as
+the regular file the path names, so a symlink/reparse sidecar,
+including one substituted concurrently, is rejected fail-closed
+rather than followed; platforms without a known no-follow open fail
+closed)
 are locked in vault→audit order with a bounded wait, and appends and
 persists revalidate the vault generation fingerprint and the
 committed audit epoch/head before writing, failing with

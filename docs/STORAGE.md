@@ -566,7 +566,13 @@ data that could be sensitive.
 Cooperative writers coordinate through stable advisory-lock sidecars
 — `<vault-name>.lock` beside the vault and `.audit.lock` inside the
 audit directory — created once, never deleted or renamed by
-cooperative code, with symlink/non-regular sidecars rejected. Locks
+cooperative code. Sidecars are opened no-follow (`O_NOFOLLOW` on
+Unix; `FILE_FLAG_OPEN_REPARSE_POINT` plus a reparse-attribute check
+on Windows) and the opened descriptor is verified to be the regular
+file the path names, so symlink/reparse/non-regular sidecars —
+including a path substituted concurrently — are rejected fail-closed
+instead of followed; platforms without a known no-follow open fail
+closed. Locks
 are taken in vault→audit order with a bounded wait; process death
 releases them, so a leftover empty sidecar is not a stale lock.
 Appends and persists revalidate the vault generation fingerprint and
