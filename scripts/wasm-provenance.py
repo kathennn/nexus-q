@@ -193,9 +193,11 @@ def generation_parameters() -> dict:
         "action_refs": [ref for ref in re.findall(
             r"^\s*(?:-\s*)?uses:\s*(\S+)", block, re.MULTILINE)
             if not ref.startswith("actions/upload-artifact@")],
-        # dtolnay is pinned by immutable SHA; the readable 1.88.0 comment
-        # and the exact expected ref are validated below.
-        "rust_toolchain": TOOLS["rust"],
+        # The effective toolchain input, not the readable comment: a
+        # missing or changed value must fail closed below.
+        "rust_toolchain": _extract(
+            r"^\s+toolchain:\s*(\S+)\s*$", block,
+            "effective Rust toolchain input"),
         "wasm_pack_install": _extract(
             r"cargo install wasm-pack --version '=?([^']+)'", block,
             "wasm-pack pin"),
@@ -226,8 +228,12 @@ def generation_parameters() -> dict:
             "generate job action refs are not the expected SHA-pinned refs: "
             f"{params['action_refs']!r}; mutable tags or unreviewed action "
             "changes fail closed")
-    if "# 1.88.0" not in block:
-        raise SystemExit("dtolnay/rust-toolchain pin lacks its 1.88.0 comment")
+    if params["rust_toolchain"] != TOOLS["rust"]:
+        raise SystemExit(
+            f"generate job effective Rust toolchain "
+            f"{params['rust_toolchain']!r} is not the expected "
+            f"{TOOLS['rust']!r}; set 'toolchain: {TOOLS['rust']}' in the "
+            "dtolnay/rust-toolchain step")
     install_commands = [
         " ".join(line.split()).removeprefix("run: ") for line in block.splitlines()
         if "cargo install wasm-pack" in line]
