@@ -37,9 +37,12 @@
   not nameable by callers. A doc-hidden, slice-based bridge remains
   only for the trusted native backend and known-answer tests, with no
   semver stability and not presented as private or stable API.
-  Controlled secret temporaries (seed halves, expanded bridge copies,
-  PKCS#8 seed DER) are wiped best-effort; this never guarantees
-  physical erasure of copies made by moves, registers, or callees.
+  Controlled secret temporaries (expanded bridge copies, PKCS#8 seed
+  DER) are wiped best-effort, and ML-KEM `from_seed` copies the seed
+  halves directly into the buffers that become key material, with no
+  intermediate plain-array copy left to wipe; the seed itself wipes on
+  drop. This never guarantees physical erasure of copies made by
+  moves, registers, or callees.
 
 ### Changed
 

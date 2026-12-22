@@ -109,15 +109,18 @@ where
     #[inline]
     #[must_use]
     pub fn from_seed(seed: Seed) -> Self {
-        // Copy `d`/`z` directly out of the seed halves: no intermediate
-        // full-seed array copy is created (#83, M4). The two halves
-        // become key material in `generate_deterministic`; the seed
+        // Copy `d`/`z` directly from the seed halves into the `B32`
+        // buffers that become key material in `generate_deterministic`:
+        // no intermediate plain `[u8; 32]` (or full-seed) array copy is
+        // created that would need wiping separately (#83, M4). The seed
         // itself wipes on drop at the end of this function. Wiping is
         // best-effort and never guarantees physical erasure of copies
-        // made by moves or register spills.
+        // made by moves, register spills, or callees.
         let bytes = seed.expose_bytes();
-        let d = B32::from(<[u8; 32]>::try_from(&bytes[..32]).expect("seed half is 32 bytes"));
-        let z = B32::from(<[u8; 32]>::try_from(&bytes[32..]).expect("seed half is 32 bytes"));
+        let mut d = B32::default();
+        d.copy_from_slice(&bytes[..32]);
+        let mut z = B32::default();
+        z.copy_from_slice(&bytes[32..]);
         Self::generate_deterministic(d, z)
     }
 
