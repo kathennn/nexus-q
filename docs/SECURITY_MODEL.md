@@ -102,56 +102,82 @@ The vault has a small state machine, and access is granted via sessions.
 
 ### 4.1 Vault states
 
-| State       | Meaning |
-|-------------|---------|
-| LOCKED      | No KEK in memory. Only metadata is readable. |
-| UNLOCKED    | At least one KEK is in memory. Operations allowed per policy. |
-| SEALED      | Temporarily locked; no new operations, existing ones finish. |
-| COMPROMISED | Detected tamper or policy violation; operations denied until admin intervention. |
+A `Session` exists in exactly one of `Unlocked`, `Sealed`, or
+`Compromised`. `Locked` describes a `Vault` handle that has not been
+unlocked; a session is never observed in it. Sealed/unlocked are
+in-memory only and are not persisted. The enforced matrix is:
 
-**Transitions:**
+| Operation class | Unlocked | Sealed | Compromised |
+|---|---|---|---|
+| Non-secret summaries and counts (`list_keys`, `find_key`, `key_count`, `list_identities`, `find_identity`, `identity_count`), `cipher`, `audit_epoch_info`, `audit_dir`, `has_audit`, `policies`, `vault` handle | allowed | allowed | denied (`StateDenied`) |
+| Public verification (`identity_verify`, `verify_credential`) | allowed, audited when a log is configured | allowed, **not** audited (no log write) | denied |
+| `verify_audit` | allowed | allowed | denied |
+| Sensitive detail (`metadata`, `key_record(s)`, `identity_record(s)`, `audit_events`) | allowed | denied | denied |
+| Writes and secret-using operations (key/identity lifecycle, sign, issue/revoke credential, encrypt/decrypt and file variants, policy changes, audit configure/remove/rotate, cipher migration) | allowed | denied | denied |
+| Backup export | allowed (see §4.4) | denied | denied |
+| `seal` / `unseal` | seal allowed | unseal allowed | denied (terminal) |
+| `lock` / `close_discard` | allowed | allowed | see §4.3 |
 
-```
-
-LOCKED ──unlock──► UNLOCKED ──lock──► LOCKED
-│
-├──seal──► SEALED ──unseal──► UNLOCKED
-│
-└──tamper──► COMPROMISED (terminal until reset)
-
-```
+**Transitions:** `Locked ──unlock──► Unlocked ──seal──► Sealed
+──unseal──► Unlocked`; `Unlocked ──lock──► Locked`; `Unlocked` or
+`Sealed ──mark_compromised──► Compromised` (terminal: no outgoing
+transition, including back to `Locked` as a healthy vault). Sealed
+cannot go directly to `Locked` in the state machine; `lock()` on a
+sealed session persists and ends the session without an intermediate
+unseal.
 
 ### 4.2 Sessions
 
-A session is the unit of access. Created when the vault is unlocked with
-a credential, ends when:
+A session is created by `Vault::unlock` and ends by `lock()`,
+`close_discard()`, or drop. There is no inactivity timeout in the
+current implementation. Sessions do not carry raw password material
+(held in zeroizing buffers by adapters, borrowed by the core only for
+KEK derivation), DEKs beyond an operation, or long-lived tokens.
 
-- The user explicitly locks the vault.
-- The session times out (configurable, default 15 minutes of inactivity).
-- The process exits.
-- The vault enters COMPROMISED state.
+### 4.3 Compromise, quarantine tombstone, and session end
 
-Sessions carry:
+`mark_compromised()` wipes in-memory secrets first, then, under the
+vault advisory lock, atomically replaces the vault file with a
+quarantine **tombstone** (`NQCOMP1` magic plus a marker/timestamp; no
+vault body). Quarantine is idempotent: an existing tombstone is
+re-synced and reported as already quarantined. A tombstone is rejected
+by `Vault::create` (refusing to overwrite it), `Vault::open`, and
+`unlock` before any password/KDF work, and generation revalidation
+rejects it in append/persist paths. If quarantine cannot be confirmed
+durable, the session stays `Compromised`, `lock()`/`lock_recoverable()`
+retry quarantine and return the session on failure, and
+`close_discard()` refuses until quarantine is confirmed; only then
+does locking a compromised session return a quarantined `Vault`
+handle, which can never be unlocked. The tombstone protects only that
+file: copies, backups, snapshots, or an already-unlocked session in
+another process are not revoked by it (see §7.10).
 
-- The identity that unlocked the vault.
-- The set of KEKs currently loaded.
-- The authorization scope (which keys, which operations).
+Normal `lock()` (Unlocked or Sealed, audit configured): deferred
+events are flushed first (§7.8); under vault→audit locks it appends
+`vault_locked` (`commit=pending_persist`), persists the body, then
+best-effort appends `session_ended` (`commit=durable`). A failure of
+that final informational append does not invalidate the durable lock.
+If body persistence fails, a `session_ended` failure event
+(`commit=none`, with the failure class) is attempted and the error is
+returned with the session retained (`lock_recoverable`). Secrets are
+then wiped (best-effort, §8.4). `close_discard()` ends the session
+without persistence or audit append, discarding unpersisted in-memory
+changes; it is the exit path when `audit_failed` blocks `lock()`.
 
-Sessions do **not** carry:
+### 4.4 The `audit_failed` overlay
 
-- Raw password material is held in zeroizing buffers by the CLI and HTTP adapters and borrowed by the core only for KEK derivation.
-- DEKs (loaded on demand, zeroized after use).
-- Long-lived tokens.
-
-### 4.3 Session termination
-
-On session end:
-
-1. All DEKs in memory are zeroized.
-2. All temporary buffers are zeroized.
-3. The KEKs are removed from memory (zeroized).
-4. The in-memory session object is dropped and no session token is retained by the core.
-5. Audit coverage records the operations that were actually performed; there is no separate SESSION_ENDED event.
+`audit_failed` is a per-session poison flag, orthogonal to the state
+above, set when an audit append or a coupled persist fails for a
+reason other than lock contention. While set: all writes and
+secret-using operations are denied (`AuditWriteFailed`), `unseal` and
+normal `lock()` are denied, and backup export is denied, so an
+unaudited in-memory mutation can never become durable or leave the
+session. Restrictive/read paths remain: `seal` is allowed without
+fabricating an audit event, non-secret summaries and public
+verification remain available (verification is not audited in this
+state), and `close_discard()` discards the session. Backup export is
+additionally denied while deferred events are queued or a
+`pending_audit_operation` is outstanding.
 
 ---
 
@@ -305,12 +331,14 @@ The audit log is append-only at the application level:
 When auditing is enabled, the current implementation records key lifecycle
 events (key_created, key_activated, key_rotated, key_revoked, key_destroyed,
 key_access_denied), identity lifecycle/signature events, credential
-issue/verify/revoke events, envelope seal/open events, and policy changes.
+issue/verify/revoke events, envelope seal/open events, policy changes,
+vault_unlocked, vault_sealed, vault_locked, session_ended,
+audit_configured, audit_removed, audit key rotation, and
+migration_performed.
 
 The implementation does not emit every historical event name from older
-design documents. In particular, there is no generic key_used event and no
-independent session_ended or vault_locked event claim. This document describes
-only behavior that the code actually emits.
+design documents. This document describes only behavior that the code
+actually emits.
 
 ### 7.6 Audit-key lifecycle and rotation
 
@@ -342,8 +370,84 @@ The implementation and regression matrix are specified in
 ### 7.7 Failure to log = failure to operate
 
 If the audit log cannot be written (disk full, permission denied), the
-**operation is denied**. We do not perform security-relevant operations
-without logging them.
+operation returns an error and the session is poisoned
+(`audit_failed`, §4.4): the in-memory mutation is never persisted and
+no further writes or secret-using operations are allowed. There is no
+rollback of the in-memory mutation itself; `close_discard()` is how
+the caller abandons it. Lock contention is the one exception, handled
+by deferral (§7.8).
+
+### 7.8 Commit classes and deferred events (`pending_events`)
+
+Every event context starts with a commit class stating what the event
+does and does not prove about durability:
+
+| Class | Meaning | Events (success outcome) |
+|---|---|---|
+| `commit=none` | No state was committed; the operation was denied or failed. | Any non-success outcome, including a failed `session_ended`. |
+| `commit=session` | The change exists only in the session's in-memory body; it becomes durable only if a later `lock()` persists it. The event alone does not prove persistence. | Default: key/identity lifecycle, policy changes, vault_unlocked, vault_sealed, audit_configured, credential revocation, etc. (`audit_removed` also carries this class, appended before the detach persist in §7.9.) |
+| `commit=external` | The effect leaves the vault (signature, credential, envelope, plaintext, exported backup) and is not represented in the persisted body. | identity_signed, credential_issued, credential_verified, envelope_sealed, envelope_opened, key_used, key_exported, backup_exported, backup_imported. |
+| `commit=pending_persist` | Appended immediately before the body persist it announces; the persist may still fail. | vault_locked. |
+| `commit=durable` | The announced change was already durable when the event was appended. | session_ended after a successful lock persist; migration_performed, whose migrated body plus pending intention commit atomically before the event (recovered on next unlock if interrupted). |
+
+If an append hits advisory-lock contention (`VaultBusy`), the event
+is queued in the in-memory `pending_events` queue, in order, and the
+operation returns `VaultBusy`. Queued events flush, in order, before
+any later event, before unsealing, and before lock persistence, so a
+`commit=session` mutation cannot become durable ahead of its event;
+backup export is denied while the queue is non-empty. The queue is
+**not** durable: dropping or discarding the session loses queued
+events, and the corresponding in-memory changes are lost with it.
+Only `commit=session` and `commit=none` events may be deferred.
+`commit=external`, `commit=pending_persist`, and `commit=durable`
+events are never queued: on contention the caller receives
+`VaultBusy`, the external result (envelope, plaintext, signature,
+credential) is withheld, and no event is recorded, so the log never
+claims delivery of a result the caller did not receive. A
+non-contention flush failure poisons the session (`audit_failed`).
+
+### 7.9 `verify_audit` and `remove_audit_dir`
+
+`verify_audit` (Unlocked/Sealed) is strictly read-only: it opens the
+log with `open_read_only_with_keyring` under vault→audit locks (the
+locks only exclude concurrent writers while reading), verifies every
+segment and the authenticated tail anchor, and checks the vault
+body's audit anchor is still present in the chain. It appends no
+event, creates no segment or anchor, and performs no repair: anchor
+lag or an interrupted epoch switch is reported as
+`AuditRecoveryRequired`, and a missing log where an anchor/head is
+expected is an anchor mismatch. Recovery writes happen only on the
+repairing open paths (unlock, enable/configure, appends), never as a
+side effect of verification.
+
+`remove_audit_dir` (Unlocked only, denied under `audit_failed` or a
+pending audit operation) first flushes deferred events, then holds
+vault→audit locks through appending `audit_removed` while the sink
+is still active **and** persisting the detached configuration
+(`audit_dir = None`) in the vault body, so no cooperative append can
+slip between the event and the detach and the removal is durable
+before the call returns. The directory and its files are untouched.
+If that persist fails, the old configuration is restored in memory
+and the session is poisoned (`audit_failed`), because `audit_removed`
+is durable while the vault still names the old sink.
+
+### 7.10 Concurrency limits
+
+Inter-process coordination is **cooperative and advisory**: stable
+lock sidecars (`<vault>.lock`, `<audit_dir>/.audit.lock`, never
+deleted or renamed by cooperative code, symlink sidecars rejected)
+are locked in vault→audit order with a bounded wait, and appends and
+persists revalidate the vault generation fingerprint and the
+committed audit epoch/head before writing, failing with
+`ConcurrentModification`/`AuditEpochStale`/`VaultBusy` instead of
+overwriting. This does not revoke or block an already-unlocked
+session in another process (it keeps its in-memory KEK/body until its
+next append/persist revalidation), does not bind processes that
+ignore the sidecars or older/external writers, and does not cover
+copies, backups, or snapshots of the vault or log. On network
+filesystems (NFS/SMB) advisory locks, atomic rename, and `fsync` may
+not have local semantics; no concurrency or durability guarantee is
+claimed there.
 
 ---
 
@@ -371,7 +475,18 @@ When the NEXUS-Q server runs as a separate process (Fase 14), it:
 - Is subject to the OS's process isolation (which we do not control but
   document).
 
-### 8.4 Cryptographic isolation
+### 8.4 Secret wiping is best-effort
+
+Session drop, lock, close, and compromise wipe the KEK, body records,
+and audit keys in place, and secret-bearing records/keys are not
+`Clone`. This is best-effort only: it does not claim total heap
+zeroization. Copies made earlier (serializer buffers, caller-owned
+plaintext/signatures/exports, backups, snapshots, swap, core dumps)
+are not reached, and key destruction is durable only after a
+successful lock persists the body (see also flash-storage limits in
+`STORAGE.md` §12.2).
+
+### 8.5 Cryptographic isolation
 
 Different uses of the same master key derive distinct subkeys via HKDF
 with distinct `info` strings (see `CRYPTOGRAPHY.md` §5.4). This prevents

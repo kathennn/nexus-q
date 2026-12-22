@@ -155,6 +155,12 @@ impl AuditLog {
             return Err(DbError::AuditAnchorMismatch);
         }
         let existing = find_segments(&dir)?;
+        if existing.is_empty() && dir.join(ANCHOR_FILE).exists() {
+            // Segments were deleted (or never completed) while the
+            // authenticated tail commitment survived. Never recreate a
+            // fresh first segment over that evidence.
+            return Err(DbError::AuditAnchorMismatch);
+        }
         let (current_number, current_path) = match existing.last() {
             Some((num, path)) => (*num, path.clone()),
             None => (1, segment_path(&dir, 1)),
@@ -204,6 +210,70 @@ impl AuditLog {
             log.persist_anchor()?;
         }
         Ok(log)
+    }
+
+    /// Opens the log strictly read-only: never creates a segment or
+    /// anchor, never repairs anchor lag, and never completes an
+    /// interrupted epoch switch. Those states return
+    /// [`DbError::AuditRecoveryRequired`] so callers that must not write
+    /// (sealed / audit-failed verification) fail explicitly instead of
+    /// silently repairing. Returns `Ok(None)` only for a genuinely
+    /// empty directory (no segments and no anchor). The returned log is
+    /// poisoned against appends.
+    pub fn open_read_only_with_keyring(
+        dir: impl AsRef<Path>,
+        keys: &[([u8; KEY_EPOCH_ID_LEN], [u8; 32])],
+        current_epoch: &[u8; KEY_EPOCH_ID_LEN],
+    ) -> Result<Option<Self>, DbError> {
+        let dir = dir.as_ref().to_path_buf();
+        if !dir.is_dir() {
+            return Err(DbError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "audit directory does not exist",
+            )));
+        }
+        let mut keyring = BTreeMap::new();
+        for (id, key) in keys {
+            if keyring.insert(*id, Zeroizing::new(*key)).is_some() {
+                return Err(DbError::AuditAnchorMismatch);
+            }
+        }
+        if !keyring.contains_key(current_epoch) {
+            return Err(DbError::AuditAnchorMismatch);
+        }
+        let existing = find_segments(&dir)?;
+        let Some((current_number, current_path)) = existing.last().cloned() else {
+            if dir.join(ANCHOR_FILE).exists() {
+                return Err(DbError::AuditAnchorMismatch);
+            }
+            return Ok(None);
+        };
+        if !dir.join(ANCHOR_FILE).exists() {
+            return Err(DbError::AuditRecoveryRequired);
+        }
+        let mut current = AuditSegment::open(&current_path)?;
+        let key = keyring
+            .get(current.key_epoch_id())
+            .ok_or(DbError::AuditAnchorMismatch)?;
+        current.set_auth_key(key);
+        current.verify()?;
+        if current.key_epoch_id() != current_epoch {
+            // Vault committed a newer epoch; completing the switch is a
+            // recovery write, forbidden here.
+            return Err(DbError::AuditRecoveryRequired);
+        }
+        let log = Self {
+            dir,
+            current,
+            current_path,
+            current_number,
+            config: AuditLogConfig::default(),
+            keyring,
+            current_epoch: *current_epoch,
+            poisoned: true,
+        };
+        log.verify_all_read_only()?;
+        Ok(Some(log))
     }
 
     /// Returns the directory the log lives in.
@@ -524,7 +594,22 @@ impl AuditLog {
     /// hash does not match, or [`DbError::Io`] if the directory
     /// cannot be read.
     pub fn verify_all(&self) -> Result<(), DbError> {
+        self.verify_all_inner(false)
+    }
+
+    /// Strict read-only verification: identical chain checks to
+    /// [`Self::verify_all`], but anchor lag / interrupted epoch switch
+    /// (states bounded recovery would repair by writing) are reported
+    /// as [`DbError::AuditRecoveryRequired`] and nothing is written.
+    pub fn verify_all_read_only(&self) -> Result<(), DbError> {
+        self.verify_all_inner(true)
+    }
+
+    fn verify_all_inner(&self, read_only: bool) -> Result<(), DbError> {
         let segments = find_segments(&self.dir)?;
+        if segments.is_empty() {
+            return Err(DbError::AuditAnchorMismatch);
+        }
         let mut expected_prev: [u8; 32] = super::audit_event::GENESIS_HASH;
 
         for (_num, path) in &segments {
@@ -545,7 +630,7 @@ impl AuditLog {
             expected_prev = seg.segment_hash()?;
         }
 
-        self.verify_anchor()?;
+        self.verify_anchor_inner(read_only)?;
         Ok(())
     }
 
@@ -590,7 +675,7 @@ impl AuditLog {
         Ok(())
     }
 
-    fn verify_anchor(&self) -> Result<(), DbError> {
+    fn verify_anchor_inner(&self, read_only: bool) -> Result<(), DbError> {
         let bytes = fs::read(self.anchor_path()).map_err(|_| DbError::AuditAnchorMismatch)?;
         let legacy_len = LEGACY_ANCHOR_MAGIC.len() + 4 + HASH_LEN + HASH_LEN;
         let current_len = ANCHOR_MAGIC.len() + 4 + KEY_EPOCH_ID_LEN + HASH_LEN + HASH_LEN;
@@ -664,12 +749,22 @@ impl AuditLog {
                 .current
                 .hash_without_last_event()
                 .is_some_and(|hash| bool::from(segment_hash.ct_eq(&hash)));
-        if (!current_anchor && !interrupted_epoch_switch && !one_event_lag)
-            || !bool::from(stored_mac.ct_eq(&expected_mac))
-        {
+        if !bool::from(stored_mac.ct_eq(&expected_mac)) {
             return Err(DbError::AuditAnchorMismatch);
         }
-        Ok(())
+        if current_anchor {
+            return Ok(());
+        }
+        if interrupted_epoch_switch || one_event_lag {
+            // Bounded-recovery states: acceptable to the repairing open,
+            // an explicit error to read-only verification.
+            return if read_only {
+                Err(DbError::AuditRecoveryRequired)
+            } else {
+                Ok(())
+            };
+        }
+        Err(DbError::AuditAnchorMismatch)
     }
 }
 
@@ -1071,6 +1166,67 @@ mod tests {
             AuditLog::open_with(&audit, config, &TEST_KEY),
             Err(DbError::AuditAnchorMismatch)
         ));
+    }
+
+    #[test]
+    fn deleting_all_segments_fails_closed_without_recreating_chain() {
+        let (_tmp, audit) = init_dir();
+        let config = AuditLogConfig { max_events: 1 };
+        {
+            let mut log = AuditLog::open_with(&audit, config, &TEST_KEY).unwrap();
+            log.append(ts(1), spec(EventType::VaultCreated)).unwrap();
+            log.append(ts(2), spec(EventType::VaultUnlocked)).unwrap();
+            log.append(ts(3), spec(EventType::KeyCreated)).unwrap();
+            assert_eq!(log.segment_count().unwrap(), 3);
+        }
+        for number in 1..=3 {
+            fs::remove_file(audit.join(format!("audit-{number:05}.nqa"))).unwrap();
+        }
+        // Anchor survives: both repairing and read-only opens fail closed
+        // and neither recreates a fresh first segment.
+        assert!(matches!(
+            AuditLog::open_with(&audit, config, &TEST_KEY),
+            Err(DbError::AuditAnchorMismatch)
+        ));
+        assert!(matches!(
+            AuditLog::open_read_only_with_keyring(
+                &audit,
+                &[(LEGACY_EPOCH_ID, TEST_KEY)],
+                &LEGACY_EPOCH_ID
+            ),
+            Err(DbError::AuditAnchorMismatch)
+        ));
+        assert!(!audit.join("audit-00001.nqa").exists());
+        assert!(audit.join(ANCHOR_FILE).exists());
+    }
+
+    #[test]
+    fn read_only_open_reports_anchor_lag_without_writing() {
+        let (_tmp, audit) = init_dir();
+        let mut log = AuditLog::open(&audit, &TEST_KEY).unwrap();
+        log.append(ts(1), spec(EventType::VaultCreated)).unwrap();
+        let old_anchor = fs::read(audit.join(ANCHOR_FILE)).unwrap();
+        log.append(ts(2), spec(EventType::VaultUnlocked)).unwrap();
+        drop(log);
+        // One-event anchor lag: bounded recovery would rewrite the anchor.
+        fs::write(audit.join(ANCHOR_FILE), &old_anchor).unwrap();
+        let segment_before = fs::read(audit.join("audit-00001.nqa")).unwrap();
+        assert!(matches!(
+            AuditLog::open_read_only_with_keyring(
+                &audit,
+                &[(LEGACY_EPOCH_ID, TEST_KEY)],
+                &LEGACY_EPOCH_ID
+            ),
+            Err(DbError::AuditRecoveryRequired)
+        ));
+        assert_eq!(fs::read(audit.join(ANCHOR_FILE)).unwrap(), old_anchor);
+        assert_eq!(
+            fs::read(audit.join("audit-00001.nqa")).unwrap(),
+            segment_before
+        );
+        // The repairing open still recovers the same state.
+        let recovered = AuditLog::open(&audit, &TEST_KEY).unwrap();
+        recovered.verify_all().unwrap();
     }
 
     #[test]

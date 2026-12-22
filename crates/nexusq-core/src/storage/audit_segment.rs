@@ -470,6 +470,19 @@ impl AuditSegment {
         let path = path.as_ref();
         let bytes = self.to_bytes()?;
         let (tmp, mut file) = create_unique_temp_file(path)?;
+        #[cfg(test)]
+        if test_hooks::take_fail_next_save_sync() {
+            // Fault injection: a partial temp write followed by a sync
+            // failure. The visible segment must remain the old complete
+            // file; the temp is cleaned up exactly as on a real error.
+            let partial = bytes.len() / 2;
+            let _ = file.write_all(&bytes[..partial]);
+            drop(file);
+            let _ = fs::remove_file(&tmp);
+            return Err(DbError::Io(std::io::Error::other(
+                "injected audit segment sync failure",
+            )));
+        }
         if let Err(error) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
             drop(file);
             let _ = fs::remove_file(&tmp);
@@ -536,6 +549,20 @@ fn create_unique_temp_file(path: &Path) -> Result<(PathBuf, fs::File), DbError> 
         std::io::ErrorKind::AlreadyExists,
         "could not allocate unique audit temp file",
     )))
+}
+
+#[cfg(test)]
+pub(crate) mod test_hooks {
+    use std::cell::Cell;
+    thread_local! {
+        static FAIL_NEXT_SAVE_SYNC: Cell<bool> = const { Cell::new(false) };
+    }
+    pub(crate) fn fail_next_save_sync() {
+        FAIL_NEXT_SAVE_SYNC.with(|flag| flag.set(true));
+    }
+    pub(crate) fn take_fail_next_save_sync() -> bool {
+        FAIL_NEXT_SAVE_SYNC.with(|flag| flag.replace(false))
+    }
 }
 
 #[cfg(test)]

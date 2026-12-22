@@ -380,15 +380,43 @@ impl From<&KeyRecord> for KeyDetail {
     }
 }
 
+/// Commit semantics of an audit event, mirroring the `commit=` context.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CommitKind {
+    /// Denied/failed attempt: no state change is claimed.
+    None,
+    /// Applied to the in-memory session only; durable only once a later
+    /// vault persistence anchors it.
+    Session,
+    /// Result delivered outside the vault (signature, ciphertext,
+    /// plaintext, exported file).
+    External,
+    PendingPersist,
+    Durable,
+}
+
+impl CommitKind {
+    /// Only session/none events may be deferred past `VaultBusy`: the
+    /// mutation they describe stays in memory and cannot become durable
+    /// until the queue flushes. An external success must never be
+    /// deferred, because the caller receives an error and the result is
+    /// withheld/destroyed, so a later flush would falsely claim delivery.
+    const fn deferrable(self) -> bool {
+        matches!(self, Self::Session | Self::None)
+    }
+}
+
 /// Audit event whose append was deferred by lock contention
-/// (`VaultBusy`). Queued in order and flushed before any later event,
-/// before unsealing, and before lock persistence, so a mutation can
-/// never become durable without its event.
+/// (`VaultBusy`). Only `commit=session`/`commit=none` events queue, in
+/// order, flushed before any later event, before unsealing, and before
+/// lock persistence, so a mutation can never become durable without its
+/// event and no undelivered external result is ever claimed.
 struct PendingEvent {
     subject: String,
     event_type: EventType,
     outcome: EventOutcome,
     context: Vec<u8>,
+    kind: CommitKind,
 }
 
 /// Result of a vault cipher migration request.
@@ -512,15 +540,23 @@ fn is_tombstone(bytes: &[u8]) -> bool {
     bytes.starts_with(TOMBSTONE_MAGIC)
 }
 
+fn lock_deadline() -> std::time::Duration {
+    #[cfg(test)]
+    if let Some(deadline) = test_hooks::lock_deadline_override() {
+        return deadline;
+    }
+    LOCK_DEADLINE
+}
 fn acquire_vault_lock(path: &Path, operation: &'static str) -> Result<FileLockGuard, VaultError> {
-    lock_exclusive(&vault_lock_path(path), LOCK_DEADLINE)?
+    lock_exclusive(&vault_lock_path(path), lock_deadline())?
         .ok_or(VaultError::VaultBusy { operation })
 }
 fn acquire_vault_shared(path: &Path, operation: &'static str) -> Result<FileLockGuard, VaultError> {
-    lock_shared(&vault_lock_path(path), LOCK_DEADLINE)?.ok_or(VaultError::VaultBusy { operation })
+    lock_shared(&vault_lock_path(path), lock_deadline())?.ok_or(VaultError::VaultBusy { operation })
 }
 fn acquire_audit_lock(dir: &Path, operation: &'static str) -> Result<FileLockGuard, VaultError> {
-    lock_exclusive(&audit_lock_path(dir), LOCK_DEADLINE)?.ok_or(VaultError::VaultBusy { operation })
+    lock_exclusive(&audit_lock_path(dir), lock_deadline())?
+        .ok_or(VaultError::VaultBusy { operation })
 }
 
 /// Writes bytes to a synced temp file beside `path`, returning its path.
@@ -1190,37 +1226,68 @@ impl Session {
         self.state
     }
 
-    /// Audit events, unlocked only. Re-read under vault→audit locks
-    /// so events appended by a concurrent session are included
-    /// instead of serving a stale in-memory segment.
+    /// Audit events, unlocked only. Re-read read-only under
+    /// vault→audit locks so events appended by a concurrent session are
+    /// included instead of serving a stale in-memory segment; reading
+    /// never repairs or creates audit files.
     pub fn audit_events(&self) -> Result<Option<Vec<crate::storage::AuditEvent>>, VaultError> {
         self.require_unlocked("audit_events")?;
-        match self.open_audit_fresh("audit_events")? {
+        match self.open_audit_read_only("audit_events")? {
             Some(log) => Ok(Some(log.current_events().to_vec())),
-            None => Ok(None),
-        }
-    }
-
-    /// Verifies audit chain (Unlocked/Sealed), re-read under
-    /// vault→audit locks so a concurrent session's valid appends do
-    /// not look like an anchor mismatch against a stale tail.
-    pub fn verify_audit(&self) -> Result<(), VaultError> {
-        self.require_not_compromised("verify_audit")?;
-        if let Some(log) = self.open_audit_fresh("verify_audit")? {
-            log.verify_all().map_err(VaultError::Audit)?;
-            if let Some(anchor) = self.body.audit_anchor.as_deref()
-                && !log.contains_event_hash(anchor)
-            {
-                return Err(crate::storage::DbError::AuditAnchorMismatch.into());
+            None => {
+                if self.body.audit_dir.is_some() {
+                    // Configured but genuinely empty on disk.
+                    if self.expected_audit_head.borrow().is_some()
+                        || self.body.audit_anchor.is_some()
+                    {
+                        return Err(crate::storage::DbError::AuditAnchorMismatch.into());
+                    }
+                    Ok(Some(Vec::new()))
+                } else {
+                    Ok(None)
+                }
             }
         }
-        Ok(())
     }
 
-    /// Opens the configured audit log fresh under vault→audit locks.
-    /// Opening can complete bounded recovery writes, so it must hold
-    /// both locks; generation is revalidated first.
-    fn open_audit_fresh(&self, operation: &'static str) -> Result<Option<AuditLog>, VaultError> {
+    /// Verifies the audit chain (Unlocked/Sealed, also with
+    /// `audit_failed`) strictly read-only under vault→audit locks.
+    /// Verification never repairs, creates, modifies, or truncates
+    /// audit files: a log that bounded recovery would have to fix
+    /// (anchor lag, interrupted epoch switch, missing segment/anchor)
+    /// returns an explicit error instead. Recovery happens only on
+    /// unlock / audit (re)configuration, never as a verify side effect.
+    pub fn verify_audit(&self) -> Result<(), VaultError> {
+        self.require_not_compromised("verify_audit")?;
+        match self.open_audit_read_only("verify_audit")? {
+            Some(log) => {
+                log.verify_all_read_only().map_err(VaultError::Audit)?;
+                if let Some(anchor) = self.body.audit_anchor.as_deref()
+                    && !log.contains_event_hash(anchor)
+                {
+                    return Err(crate::storage::DbError::AuditAnchorMismatch.into());
+                }
+                Ok(())
+            }
+            None => {
+                if self.body.audit_dir.is_some()
+                    && (self.expected_audit_head.borrow().is_some()
+                        || self.body.audit_anchor.is_some())
+                {
+                    return Err(crate::storage::DbError::AuditAnchorMismatch.into());
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Opens the configured audit log strictly read-only under
+    /// vault→audit locks (locks only exclude concurrent writers while
+    /// reading; nothing is written). Generation is revalidated first.
+    fn open_audit_read_only(
+        &self,
+        operation: &'static str,
+    ) -> Result<Option<AuditLog>, VaultError> {
         let Some(dir) = self.body.audit_dir.clone() else {
             return Ok(None);
         };
@@ -1228,11 +1295,7 @@ impl Session {
         let _vault_guard = acquire_vault_lock(&self.vault.path, operation)?;
         let _audit_guard = acquire_audit_lock(&resolved, operation)?;
         self.validate_generation_locked()?;
-        Ok(Some(open_audit_log(
-            &resolved,
-            &self.body,
-            self.kek.as_ref(),
-        )?))
+        open_audit_log_read_only(&resolved, &self.body, self.kek.as_ref())
     }
 
     /// Revalidates tombstone/generation. Caller holds the vault lock.
@@ -2506,11 +2569,21 @@ impl Session {
                 "pending audit operation must complete first",
             ));
         }
+        // Deferred events belong to the previous sink and must land
+        // there, in order, before the configuration switches.
+        self.flush_pending_events()?;
 
         // Opening the log can write (anchor repair, epoch-transition
         // completion), so it happens under vault→audit locks after
         // generation revalidation, never unlocked.
         let resolved = resolve_audit_path(&self.vault.path, audit_dir);
+        if !resolved.is_dir() {
+            return Err(crate::storage::DbError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "audit directory does not exist",
+            ))
+            .into());
+        }
         let vault_guard = acquire_vault_lock(&self.vault.path, "set_audit_dir")?;
         let audit_guard = acquire_audit_lock(&resolved, "set_audit_dir")?;
         self.validate_generation_locked()?;
@@ -2537,8 +2610,11 @@ impl Session {
 
     /// Removes the audit log configuration from the vault.
     ///
-    /// The current session stops writing to the log. The directory
-    /// itself and its files are untouched.
+    /// Records `AuditRemoved`, then persists the detached configuration
+    /// while still holding the vault→audit locks, so no cooperative
+    /// session can append with the old configuration afterwards. The
+    /// current session stops writing to the log. The directory itself
+    /// and its files are untouched.
     ///
     /// # Errors
     ///
@@ -2551,36 +2627,65 @@ impl Session {
                 "pending audit operation must complete first",
             ));
         }
-        // Record the administrative removal while the authenticated
-        // audit sink is still active, holding vault→audit locks
-        // through the detach so no append can slip in between.
-        if let Some(dir) = self.body.audit_dir.clone() {
-            let resolved = resolve_audit_path(&self.vault.path, Path::new(&dir));
-            let vault_guard = acquire_vault_lock(&self.vault.path, "remove_audit_dir")?;
-            let audit_guard = acquire_audit_lock(&resolved, "remove_audit_dir")?;
-            let appended = self.append_locked(
-                &vault_guard,
-                Some(&audit_guard),
-                "vault",
-                EventType::AuditRemoved,
-                EventOutcome::Success,
-                Self::commit_context(&EventType::AuditRemoved, EventOutcome::Success, &[]),
-            );
-            if let Err(error) = appended {
-                if !matches!(error, VaultError::VaultBusy { .. }) {
-                    self.audit_failed.set(true);
-                }
-                return Err(error);
+        let Some(dir) = self.body.audit_dir.clone() else {
+            *self.audit.borrow_mut() = None;
+            return Ok(());
+        };
+        // Deferred session events belong to the old configuration and
+        // must land before AuditRemoved, preserving order.
+        self.flush_pending_events()?;
+        let resolved = resolve_audit_path(&self.vault.path, Path::new(&dir));
+        // Hold vault→audit locks through append AND persistence of the
+        // detached configuration. Releasing earlier would let a
+        // cooperative session with the old configuration append after
+        // AuditRemoved; persisting under the locks changes the vault
+        // generation, so such a session then fails generation
+        // revalidation instead of appending.
+        let vault_guard = acquire_vault_lock(&self.vault.path, "remove_audit_dir")?;
+        let audit_guard = acquire_audit_lock(&resolved, "remove_audit_dir")?;
+        if self.audit.borrow().is_none() {
+            // Configured on disk but not open in this session: open it
+            // (recovery-capable, under both locks) so AuditRemoved is
+            // really recorded, never silently skipped.
+            self.validate_generation_locked()?;
+            let log = open_audit_log(&resolved, &self.body, self.kek.as_ref())?;
+            *self.expected_audit_head.borrow_mut() = log.head_event_hash().map(ToOwned::to_owned);
+            *self.audit.borrow_mut() = Some(log);
+        }
+        let appended = self.append_locked(
+            &vault_guard,
+            Some(&audit_guard),
+            "vault",
+            EventType::AuditRemoved,
+            EventOutcome::Success,
+            Self::commit_context(&EventType::AuditRemoved, EventOutcome::Success, &[]),
+        );
+        if let Err(error) = appended {
+            if !matches!(error, VaultError::VaultBusy { .. }) {
+                self.audit_failed.set(true);
             }
-            if let Some(log) = self.audit.borrow().as_ref() {
-                self.body.audit_anchor = log.head_event_hash().map(ToOwned::to_owned);
-            }
+            return Err(error);
+        }
+        if let Some(log) = self.audit.borrow().as_ref() {
+            self.body.audit_anchor = log.head_event_hash().map(ToOwned::to_owned);
         }
         self.body.audit_dir = None;
+        if let Err(error) = self.persist_body_locked(&vault_guard) {
+            // Detach did not commit: restore the old configuration in
+            // memory and poison the session, because AuditRemoved is
+            // durable while the vault still names the old sink. Never
+            // persist further state from this session.
+            self.body.audit_dir = Some(dir);
+            self.audit_failed.set(true);
+            return Err(error);
+        }
+        #[cfg(test)]
+        test_hooks::maybe_kill("remove_audit_after_persist");
         *self.audit.borrow_mut() = None;
+        drop(audit_guard);
+        drop(vault_guard);
         Ok(())
     }
-
     /// Returns the configured audit directory, if any.
     pub fn audit_dir(&self) -> Result<Option<&str>, VaultError> {
         self.require_not_compromised("audit_dir")?;
@@ -2612,6 +2717,14 @@ impl Session {
                 "pending audit operation must complete first",
             ));
         }
+        self.flush_pending_events()?;
+        if !audit_dir.as_ref().is_dir() {
+            return Err(crate::storage::DbError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "audit directory does not exist",
+            ))
+            .into());
+        }
         // Opening can write recovery state; hold vault→audit locks.
         let _vault_guard = acquire_vault_lock(&self.vault.path, "enable_audit")?;
         let _audit_guard = acquire_audit_lock(audit_dir.as_ref(), "enable_audit")?;
@@ -2631,6 +2744,10 @@ impl Session {
     /// be completed from the durable current-epoch marker.
     pub fn rotate_audit_key(&mut self) -> Result<(), VaultError> {
         self.require_writes_allowed()?;
+        // Rotation persists the body; deferred session events must be
+        // durable first or that persistence would commit mutations
+        // without their events (and strand them in the old epoch).
+        self.flush_pending_events()?;
         let audit_dir = self
             .body
             .audit_dir
@@ -2700,25 +2817,33 @@ impl Session {
     /// Returns `Ok(())` when no log is configured. Returns an error
     /// when a log is configured but the write fails, which causes the
     /// caller's operation to fail.
+    fn commit_kind(event_type: &EventType, outcome: EventOutcome) -> CommitKind {
+        if outcome != EventOutcome::Success {
+            return CommitKind::None;
+        }
+        match event_type {
+            EventType::IdentitySigned
+            | EventType::CredentialIssued
+            | EventType::CredentialVerified
+            | EventType::EnvelopeSealed
+            | EventType::EnvelopeOpened
+            | EventType::KeyUsed
+            | EventType::KeyExported
+            | EventType::BackupExported
+            | EventType::BackupImported => CommitKind::External,
+            EventType::MigrationPerformed | EventType::SessionEnded => CommitKind::Durable,
+            EventType::VaultLocked => CommitKind::PendingPersist,
+            _ => CommitKind::Session,
+        }
+    }
+
     fn commit_context(event_type: &EventType, outcome: EventOutcome, extra: &[u8]) -> Vec<u8> {
-        let base: &[u8] = if outcome != EventOutcome::Success {
-            b"commit=none"
-        } else {
-            match event_type {
-                EventType::IdentitySigned
-                | EventType::CredentialIssued
-                | EventType::CredentialVerified
-                | EventType::EnvelopeSealed
-                | EventType::EnvelopeOpened
-                | EventType::KeyUsed
-                | EventType::KeyExported
-                | EventType::BackupExported
-                | EventType::BackupImported => b"commit=external",
-                EventType::MigrationPerformed => b"commit=durable",
-                EventType::VaultLocked => b"commit=pending_persist",
-                EventType::SessionEnded => b"commit=durable",
-                _ => b"commit=session",
-            }
+        let base: &[u8] = match Self::commit_kind(event_type, outcome) {
+            CommitKind::None => b"commit=none",
+            CommitKind::Session => b"commit=session",
+            CommitKind::External => b"commit=external",
+            CommitKind::PendingPersist => b"commit=pending_persist",
+            CommitKind::Durable => b"commit=durable",
         };
         let mut context = base.to_vec();
         if !extra.is_empty() {
@@ -2762,15 +2887,28 @@ impl Session {
             for (_, key) in &mut keys {
                 key.zeroize();
             }
-            if let Some(tail) = tail? {
-                if tail.epoch != self.session_epoch() {
-                    return Err(VaultError::AuditEpochStale {
-                        session_epoch: self.session_epoch(),
-                        committed_epoch: tail.epoch,
-                    });
+            match tail? {
+                Some(tail) => {
+                    if tail.epoch != self.session_epoch() {
+                        return Err(VaultError::AuditEpochStale {
+                            session_epoch: self.session_epoch(),
+                            committed_epoch: tail.epoch,
+                        });
+                    }
+                    if tail.head != *self.expected_audit_head.borrow() {
+                        return Err(VaultError::ConcurrentModification);
+                    }
                 }
-                if tail.head != *self.expected_audit_head.borrow() {
-                    return Err(VaultError::ConcurrentModification);
+                None => {
+                    // No segments on disk. Accept only a genuinely empty
+                    // audit (nothing expected, nothing anchored); if a
+                    // head/anchor exists, segments were deleted and
+                    // appending would silently start a fresh chain.
+                    if self.expected_audit_head.borrow().is_some()
+                        || self.body.audit_anchor.is_some()
+                    {
+                        return Err(crate::storage::DbError::AuditAnchorMismatch.into());
+                    }
                 }
             }
         }
@@ -2847,18 +2985,23 @@ impl Session {
         if self.audit.borrow().is_none() {
             return Ok(());
         }
+        let kind = Self::commit_kind(&event_type, outcome);
         let context = Self::commit_context(&event_type, outcome, &extra);
         // Earlier deferred events go first, preserving order. If
-        // contention persists, this event queues behind them instead
-        // of being lost: the caller's mutation stays in memory and
-        // cannot become durable until the queue flushes at lock.
+        // contention persists, a deferrable (session/none) event queues
+        // behind them instead of being lost: the caller's mutation stays
+        // in memory and cannot become durable until the queue flushes at
+        // lock. An external success is never queued: the caller gets the
+        // error and withholds/destroys the result, so queueing would
+        // later claim a delivery that never happened.
         if let Err(error) = self.flush_pending_events() {
-            if matches!(error, VaultError::VaultBusy { .. }) {
+            if matches!(error, VaultError::VaultBusy { .. }) && kind.deferrable() {
                 self.pending_events.borrow_mut().push(PendingEvent {
                     subject: subject.to_string(),
                     event_type,
                     outcome,
                     context,
+                    kind,
                 });
             }
             return Err(error);
@@ -2867,12 +3010,17 @@ impl Session {
             Ok(()) => Ok(()),
             Err(error) => {
                 if matches!(error, VaultError::VaultBusy { .. }) {
-                    self.pending_events.borrow_mut().push(PendingEvent {
-                        subject: subject.to_string(),
-                        event_type,
-                        outcome,
-                        context,
-                    });
+                    if kind.deferrable() {
+                        self.pending_events.borrow_mut().push(PendingEvent {
+                            subject: subject.to_string(),
+                            event_type,
+                            outcome,
+                            context,
+                            kind,
+                        });
+                    }
+                    // External + VaultBusy: nothing queued, session not
+                    // poisoned; the operation simply did not happen.
                 } else {
                     self.audit_failed.set(true);
                 }
@@ -2930,6 +3078,13 @@ impl Session {
             let Some((subject, event_type, outcome, context)) = front else {
                 return Ok(());
             };
+            debug_assert!(
+                self.pending_events
+                    .borrow()
+                    .first()
+                    .is_some_and(|event| event.kind.deferrable()),
+                "only session/none events may be deferred"
+            );
             match self.try_append(&subject, &event_type, outcome, &context) {
                 Ok(()) => {
                     self.pending_events.borrow_mut().remove(0);
@@ -3094,6 +3249,9 @@ impl Session {
     /// it upgrades the header to explicit v2 AES-256-GCM.
     pub fn migrate_cipher(&mut self, target: VaultCipher) -> Result<MigrationReport, VaultError> {
         self.require_writes_allowed()?;
+        // Migration persists the body atomically; deferred session
+        // events must land first, in order.
+        self.flush_pending_events()?;
         if self.body.pending_audit_operation.is_some() {
             return Err(VaultError::Corrupt(
                 "pending audit operation must complete first",
@@ -3315,7 +3473,9 @@ impl Session {
                     // invalidates the durable lock or returns a session.
                     #[cfg(test)]
                     if test_hooks::fail_session_ended() {
-                        return Ok(());
+                        // Arm a real partial-write/sync failure inside
+                        // the segment save performed by this append.
+                        crate::storage::audit_segment::test_hooks::fail_next_save_sync();
                     }
                     let _ = self.append_locked(
                         &vault_guard,
@@ -3549,6 +3709,21 @@ fn open_audit_log(dir: &Path, body: &VaultBody, kek: &[u8]) -> Result<AuditLog, 
     Ok(result?)
 }
 
+/// Strictly read-only variant: no creation, no anchor repair, no epoch
+/// switch completion. Recovery-needed states are explicit errors.
+fn open_audit_log_read_only(
+    dir: &Path,
+    body: &VaultBody,
+    kek: &[u8],
+) -> Result<Option<AuditLog>, VaultError> {
+    let (mut keys, current_epoch) = audit_keyring(body, kek)?;
+    let result = AuditLog::open_read_only_with_keyring(dir, &keys, &current_epoch);
+    for (_, key) in &mut keys {
+        key.zeroize();
+    }
+    Ok(result?)
+}
+
 type AuditKeyring = Vec<([u8; 16], [u8; 32])>;
 
 fn audit_keyring(body: &VaultBody, kek: &[u8]) -> Result<(AuditKeyring, [u8; 16]), VaultError> {
@@ -3624,6 +3799,16 @@ pub(crate) mod test_hooks {
     }
     pub(crate) fn fail_session_ended() -> bool {
         FAIL_SESSION_ENDED.with(|flag| flag.replace(false))
+    }
+    thread_local! {
+        static LOCK_DEADLINE_OVERRIDE: Cell<Option<std::time::Duration>> =
+            const { Cell::new(None) };
+    }
+    pub(crate) fn set_lock_deadline_override(value: Option<std::time::Duration>) {
+        LOCK_DEADLINE_OVERRIDE.with(|flag| flag.set(value));
+    }
+    pub(crate) fn lock_deadline_override() -> Option<std::time::Duration> {
+        LOCK_DEADLINE_OVERRIDE.with(|flag| flag.get())
     }
     /// Multiprocess test rendezvous: when NEXUSQ_TEST_KILL_AT matches,
     /// signal readiness then park until the parent kills this process.
@@ -4263,7 +4448,7 @@ mod tests {
             let session = vault.unlock(b"pw").unwrap();
             let record = session.key_record(&id).unwrap().unwrap();
             assert_eq!(record.status(), KeyStatus::Active);
-            assert!(!record.material_len == 0);
+            assert!(record.material_len != 0);
         }
 
         // Destroy and lock: destruction is now durable.
@@ -6259,6 +6444,7 @@ mod tests {
         // Hold the audit lock past the append deadline: the mutation
         // applies in memory, its event queues, and lock must flush
         // the queue before persisting the key.
+        test_hooks::set_lock_deadline_override(Some(std::time::Duration::from_millis(100)));
         let held = lock_exclusive(
             &audit_lock_path(&audit_dir),
             std::time::Duration::from_secs(1),
@@ -6269,6 +6455,7 @@ mod tests {
             .generate_key(Algorithm::Ed25519, Purpose::Sign)
             .unwrap_err();
         assert!(matches!(err, VaultError::VaultBusy { .. }));
+        test_hooks::set_lock_deadline_override(None);
         drop(held);
 
         let vault = session.lock().unwrap();
@@ -6388,11 +6575,41 @@ mod tests {
         session
             .generate_key(Algorithm::Ed25519, Purpose::Sign)
             .unwrap();
+        // Real fault injection: partial temp write + sync failure inside
+        // the SessionEnded segment save, after VaultLocked persisted.
         test_hooks::set_fail_session_ended(true);
         let vault = session.lock().unwrap();
+        // No orphan temp segment is left visible in the audit directory.
+        let audit = dir.path().join("audit");
+        assert!(
+            fs::read_dir(&audit)
+                .unwrap()
+                .filter_map(Result::ok)
+                .all(|entry| !entry.file_name().to_string_lossy().contains(".tmp-")),
+            "failed append must clean its temp file"
+        );
         let reopened = vault.unlock(b"pw").unwrap();
         assert_eq!(reopened.key_count().unwrap(), 1);
+        // Chain verifies as-is: absence of SessionEnded needs no recovery
+        // and VaultLocked was not duplicated by the failed append.
         reopened.verify_audit().unwrap();
+        let events = reopened.audit_events().unwrap().unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.event_type == EventType::VaultLocked)
+                .count(),
+            2,
+            "one VaultLocked from setup lock, one from the failed-marker lock"
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.event_type == EventType::SessionEnded)
+                .count(),
+            1,
+            "only the setup lock produced SessionEnded"
+        );
     }
 
     #[test]
@@ -6496,6 +6713,222 @@ mod tests {
     }
 
     #[test]
+    fn vault_busy_external_events_are_never_deferred() {
+        let dir = TempDir::new().unwrap();
+        let (path, audit_dir) = audit_vault(&dir);
+        let mut session = Vault::open(&path).unwrap().unlock(b"pw").unwrap();
+        let identity = session.create_identity(None).unwrap();
+        let key_id = make_active_aead_key(&mut session);
+        let envelope = session.encrypt(&key_id, b"payload", Vec::new()).unwrap();
+        let count = |session: &Session, kind: EventType| {
+            session
+                .audit_events()
+                .unwrap()
+                .unwrap()
+                .iter()
+                .filter(|event| event.event_type == kind)
+                .count()
+        };
+        let before = (
+            count(&session, EventType::IdentitySigned),
+            count(&session, EventType::EnvelopeSealed),
+            count(&session, EventType::EnvelopeOpened),
+            count(&session, EventType::BackupExported),
+        );
+
+        test_hooks::set_lock_deadline_override(Some(std::time::Duration::from_millis(100)));
+        let held = lock_exclusive(
+            &audit_lock_path(&audit_dir),
+            std::time::Duration::from_secs(1),
+        )
+        .unwrap()
+        .unwrap();
+        // Sign, encrypt, decrypt, export: every external result is
+        // withheld under contention and none may queue a success event.
+        assert!(matches!(
+            session.identity_sign(&identity, b"message"),
+            Err(VaultError::VaultBusy { .. })
+        ));
+        assert!(matches!(
+            session.encrypt(&key_id, b"more", Vec::new()),
+            Err(VaultError::VaultBusy { .. })
+        ));
+        assert!(matches!(
+            session.decrypt(&envelope),
+            Err(VaultError::VaultBusy { .. })
+        ));
+        let backup = dir.path().join("contended.nqb");
+        assert!(crate::storage::backup::export(&session, &backup, b"backup").is_err());
+        assert!(!backup.exists(), "contended export must not deliver a file");
+        assert!(
+            session.pending_events.borrow().is_empty(),
+            "external events must never enter pending_events"
+        );
+        assert!(!session.audit_failed.get(), "VaultBusy must not poison");
+        test_hooks::set_lock_deadline_override(None);
+        drop(held);
+
+        // Locking flushes the (empty) queue; no false external event may
+        // appear for the withheld results.
+        let vault = session.lock().unwrap();
+        let reopened = vault.unlock(b"pw").unwrap();
+        let after = (
+            count(&reopened, EventType::IdentitySigned),
+            count(&reopened, EventType::EnvelopeSealed),
+            count(&reopened, EventType::EnvelopeOpened),
+            count(&reopened, EventType::BackupExported),
+        );
+        assert_eq!(before, after);
+        reopened.verify_audit().unwrap();
+    }
+
+    #[test]
+    fn verify_audit_sealed_and_audit_failed_never_repairs() {
+        let dir = TempDir::new().unwrap();
+        let (path, audit_dir) = audit_vault(&dir);
+        let mut session = Vault::open(&path).unwrap().unlock(b"pw").unwrap();
+        session.seal().unwrap();
+        // Manufacture a one-event anchor lag behind the sealed session:
+        // append externally, then restore the previous anchor. Bounded
+        // recovery would rewrite the anchor; verify must not.
+        let old_anchor = fs::read(audit_dir.join("audit.anchor")).unwrap();
+        {
+            let mut log = open_audit_log(&audit_dir, &session.body, session.kek.as_ref()).unwrap();
+            log.append(
+                Timestamp::now().unwrap(),
+                AuditEventSpec::new(EventType::KeyCreated).with_actor("test"),
+            )
+            .unwrap();
+        }
+        fs::write(audit_dir.join("audit.anchor"), &old_anchor).unwrap();
+        let snapshot = |audit_dir: &Path| {
+            let mut entries: Vec<(String, Vec<u8>)> = fs::read_dir(audit_dir)
+                .unwrap()
+                .filter_map(Result::ok)
+                .map(|entry| {
+                    (
+                        entry.file_name().to_string_lossy().into_owned(),
+                        fs::read(entry.path()).unwrap(),
+                    )
+                })
+                .collect();
+            entries.sort();
+            entries
+        };
+        let before = snapshot(&audit_dir);
+        let err = session.verify_audit().unwrap_err();
+        assert!(
+            matches!(
+                err,
+                VaultError::Audit(crate::storage::DbError::AuditRecoveryRequired)
+            ),
+            "sealed verify must report recovery-required, got {err:?}"
+        );
+        assert_eq!(snapshot(&audit_dir), before, "sealed verify wrote files");
+
+        session.audit_failed.set(true);
+        let err = session.verify_audit().unwrap_err();
+        assert!(matches!(
+            err,
+            VaultError::Audit(crate::storage::DbError::AuditRecoveryRequired)
+        ));
+        assert_eq!(
+            snapshot(&audit_dir),
+            before,
+            "audit_failed verify wrote files"
+        );
+        session.close_discard().unwrap();
+    }
+
+    #[test]
+    fn append_after_all_segments_deleted_fails_closed() {
+        let dir = TempDir::new().unwrap();
+        let (path, audit_dir) = audit_vault(&dir);
+        let mut session = Vault::open(&path).unwrap().unlock(b"pw").unwrap();
+        session.rotate_audit_key().unwrap();
+        session
+            .generate_key(Algorithm::Ed25519, Purpose::Sign)
+            .unwrap();
+        let segments: Vec<PathBuf> = fs::read_dir(&audit_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "nqa"))
+            .collect();
+        assert!(segments.len() >= 2, "expected multiple segments");
+        for segment in &segments {
+            fs::remove_file(segment).unwrap();
+        }
+        let err = session
+            .generate_key(Algorithm::Ed25519, Purpose::Sign)
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                VaultError::Audit(crate::storage::DbError::AuditAnchorMismatch)
+            ),
+            "deleted segments must fail closed, got {err:?}"
+        );
+        assert!(
+            fs::read_dir(&audit_dir)
+                .unwrap()
+                .filter_map(Result::ok)
+                .all(|entry| entry.path().extension().is_none_or(|ext| ext != "nqa")),
+            "append must not recreate a fresh chain"
+        );
+        session.close_discard().unwrap();
+        // Unlock also fails closed instead of rebuilding the log.
+        assert!(Vault::open(&path).unwrap().unlock(b"pw").is_err());
+    }
+
+    #[test]
+    fn multiprocess_remove_audit_dir_blocks_stale_appends() {
+        let dir = TempDir::new().unwrap();
+        let (path, audit_dir) = audit_vault(&dir);
+        let mut stale = Vault::open(&path).unwrap().unlock(b"pw").unwrap();
+        let ready = dir.path().join("ready-remove");
+        let mut child = spawn_m1_child(
+            "remove_audit",
+            &path,
+            &ready,
+            Some("remove_audit_after_persist"),
+        );
+        wait_ready(&ready);
+        // Child holds vault→audit locks after persisting the detach:
+        // the stale session cannot append in the window.
+        test_hooks::set_lock_deadline_override(Some(std::time::Duration::from_millis(100)));
+        let err = stale
+            .generate_key(Algorithm::Ed25519, Purpose::Sign)
+            .unwrap_err();
+        assert!(matches!(err, VaultError::VaultBusy { .. }));
+        test_hooks::set_lock_deadline_override(None);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        // After the locks release, the persisted generation has moved:
+        // flushing the deferred session event must abort, not append
+        // with the old audit configuration after AuditRemoved.
+        let err = stale.flush_pending_events().unwrap_err();
+        assert!(matches!(err, VaultError::ConcurrentModification));
+        stale.close_discard().unwrap();
+
+        let mut reopened = Vault::open(&path).unwrap().unlock(b"pw").unwrap();
+        assert!(reopened.audit_dir().unwrap().is_none());
+        reopened.enable_audit(&audit_dir).unwrap();
+        let events = reopened.audit_events().unwrap().unwrap();
+        let removed_at = events
+            .iter()
+            .position(|event| event.event_type == EventType::AuditRemoved)
+            .expect("AuditRemoved recorded");
+        assert!(
+            events[removed_at + 1..]
+                .iter()
+                .all(|event| event.event_type != EventType::KeyCreated),
+            "no stale append may land after AuditRemoved"
+        );
+        reopened.verify_audit().unwrap();
+    }
+
+    #[test]
     fn m1m2m7_child_process_entry() {
         let Ok(role) = std::env::var("NEXUSQ_M1_CHILD_ROLE") else {
             return;
@@ -6518,6 +6951,10 @@ mod tests {
                 session
                     .migrate_cipher(VaultCipher::ChaCha20Poly1305)
                     .unwrap();
+            }
+            "remove_audit" => {
+                let mut session = Vault::open(&path).unwrap().unlock(b"pw").unwrap();
+                session.remove_audit_dir().unwrap();
             }
             other => panic!("unknown child role {other}"),
         }

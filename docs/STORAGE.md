@@ -188,7 +188,13 @@ Writing a vault file is done atomically:
 4. `fsync` the containing directory.
 
 `rename(2)` is atomic on POSIX. Readers always see either the old or the
-new file, never a partial write.
+new file, never a partial write. On Windows, replacement uses
+`MoveFileExW` with `MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH`
+and there is no parent-directory `fsync` equivalent: the guarantee is
+atomic replacement plus write-through completion, **without** a claim
+of power-loss parity with the Unix rename + directory-sync sequence.
+The same distinction applies to every atomic publication below
+(vault body, tombstone, audit segment/anchor).
 
 ### 4.6 Failure modes
 
@@ -445,8 +451,14 @@ Segmentation allows:
 ### 7.3 Append-only, fsync per event
 
 Every audit event is `fsync`'d before the operation is considered
-successful. If the audit write fails, the operation **fails** (see
-`SECURITY_MODEL.md` §7.7).
+successful. If the audit write fails, the operation returns an error
+and the session is poisoned (`audit_failed`): the in-memory mutation
+is never persisted, and only restrictive/read paths plus
+`close_discard()` remain (see `SECURITY_MODEL.md` §4.4, §7.7). Lock
+contention instead queues the event in the non-durable in-memory
+`pending_events` queue and returns `VaultBusy`; queued events flush
+in order before later events, unsealing, or lock persistence
+(`SECURITY_MODEL.md` §7.8).
 
 ### 7.4 Verification
 
@@ -493,25 +505,30 @@ the highest-numbered segment.
 
 Failure to log means failure to operate. If a segment cannot be
 written (disk full, permissions revoked), the operation returns an
-error and the caller must treat it as failed. The session is not
-left in a half-audited state: the mutation that already happened
-stays in memory, but the caller knows the log did not record it and
-can decide how to proceed. This is documented behavior, not a
-rollback.
+error, the session is poisoned (`audit_failed`), and the in-memory
+mutation must never be persisted or exported; `close_discard()`
+abandons it. This is documented behavior, not a rollback.
 
-Verification. To verify the log independently, open it again and
-call verify_all:
-
-```rust
-session.verify_audit()?;
-log.verify_all()?;
-```
-
-verify_all walks every segment in numeric order, checks each
+Verification. `session.verify_audit()?` re-reads the log fresh under
+vault→audit locks, walks every segment in numeric order, checks each
 segment's internal chain (index monotonicity, prev_hash linkage,
-per-event hash), and confirms that each segment's prev_segment
-matches its predecessor's segment_hash. Any mismatch is a tamper
-indication.
+per-event hash), confirms each segment's prev_segment matches its
+predecessor's segment_hash, verifies the authenticated tail anchor,
+and checks the vault body's audit anchor is still present. It
+appends no event and performs no repair: it uses the strictly
+read-only open (`open_read_only_with_keyring`), which creates no
+segment or anchor and reports anchor lag / interrupted epoch switch
+as `AuditRecoveryRequired`. Recovery writes happen only on the
+repairing open paths (unlock, enable/configure, appends). Any other
+mismatch is a tamper indication and fails closed.
+
+Removing the audit configuration (`remove_audit_dir`, Unlocked only)
+flushes deferred events, then holds vault→audit locks through
+appending `audit_removed` and persisting the detached configuration
+in the vault body, so the removal is durable before it returns; the
+directory and files are untouched. A persist failure restores the
+old configuration in memory and poisons the session
+(`audit_failed`).
 
 Rotation. Segments rotate automatically at max_events (default
 1000). The rotation is transparent: appending past the threshold
@@ -543,6 +560,29 @@ IdentityId), the outcome, and a small opaque context blob that the
 application controls. The core library never fills context with
 data that could be sensitive.
 ---
+
+### 7.7 Lock sidecars, tombstone, and concurrency limits
+
+Cooperative writers coordinate through stable advisory-lock sidecars
+— `<vault-name>.lock` beside the vault and `.audit.lock` inside the
+audit directory — created once, never deleted or renamed by
+cooperative code, with symlink/non-regular sidecars rejected. Locks
+are taken in vault→audit order with a bounded wait; process death
+releases them, so a leftover empty sidecar is not a stale lock.
+Appends and persists revalidate the vault generation fingerprint and
+committed audit epoch/head under the locks. The locks are advisory:
+they do not revoke an already-unlocked session in another process,
+do not bind writers that ignore the sidecars, and do not cover
+copies, backups, or snapshots. No guarantee is claimed on network
+filesystems (NFS/SMB), where lock, rename, and `fsync` semantics may
+differ.
+
+Marking a session compromised atomically replaces the vault file
+with a quarantine tombstone (`NQCOMP1` magic, marker, timestamp; no
+vault body) through the same synced-temp + replace + parent-sync
+path, idempotently. `create`/`open`/`unlock` reject a tombstone
+before password work. It quarantines only that file, not copies or
+backups.
 
 ## 8. Backup bundle (F-05)
 
@@ -634,8 +674,11 @@ All five formats use the same atomic-write pattern:
 3. `rename` to the final name.
 4. `fsync` the containing directory.
 
-This guarantees that a reader always sees a consistent file, and that a
-crash leaves the filesystem in a recoverable state.
+On Unix this gives a consistent file and a recoverable state after a
+crash, subject to the filesystem and hardware honouring `fsync`. On
+Windows the replacement is atomic and write-through, but without a
+parent-directory sync there is no claimed power-loss parity with
+Unix (see §4.5).
 
 ### 9.1 Orphan temp files
 
@@ -751,8 +794,10 @@ Each format detects corruption in its own way:
   good copy exists.
 - **Storage DB corrupted**: refuse to open; attempt repair from
   redundancy (if available) or rebuild index from vault + envelopes.
-- **Audit log corrupted**: verification fails; the log is flagged as
-  tampered. Operations may continue but with warnings.
+- **Audit log corrupted**: verification fails closed; unlock and
+  appends are refused rather than continuing with warnings. Bounded
+  recovery (anchor lag / interrupted epoch switch) is the only
+  repair, and only on the repairing open path.
 - **Backup corrupted**: refuse to restore; the backup is unusable.
 
 ### 11.4 No silent repair
@@ -808,10 +853,11 @@ anywhere). The README warns against it.
 
 ### 12.4 Network filesystems
 
-NFS, SMB, and similar filesystems may not provide atomic `rename` or
-reliable `fsync`. NEXUS-Q detects unsupported filesystems where possible
-and refuses to operate, but detection is imperfect. Documented
-limitation.
+NFS, SMB, and similar filesystems may not provide atomic `rename`,
+reliable `fsync`, or advisory-lock semantics equivalent to a local
+filesystem. No concurrency or power-loss durability guarantee is
+claimed there; keep the vault and audit log on a local filesystem.
+Documented limitation.
 
 ### 12.5 File permissions
 

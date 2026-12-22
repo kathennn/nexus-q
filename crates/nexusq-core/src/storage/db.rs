@@ -146,6 +146,13 @@ pub enum DbError {
     #[error("audit anchor mismatch")]
     AuditAnchorMismatch,
 
+    /// The audit log is in a state that bounded recovery would have to
+    /// repair (anchor lag, interrupted epoch switch, missing initial
+    /// segment/anchor). Read-only verification reports this instead of
+    /// writing.
+    #[error("audit log recovery required")]
+    AuditRecoveryRequired,
+
     /// A record kind byte was not recognized.
     #[error("unknown record kind: {0}")]
     UnknownKind(u8),

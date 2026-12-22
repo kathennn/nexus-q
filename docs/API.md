@@ -141,6 +141,18 @@ let vault = session.lock()?;
 `Vault::open(path)` is used to reopen an existing vault. There is no global
 `Nexus` object and no asynchronous core API.
 
+Sessions are `Unlocked`, `Sealed` (non-secret summaries and public
+verification only; sensitive detail and writes denied), or
+`Compromised` (terminal; everything denied and the vault file is
+quarantined with a tombstone). An `audit_failed` session additionally
+denies writes, unsealing, normal `lock()`, and backup export; use
+`close_discard()` to abandon unpersisted changes. Audit event
+contexts carry a commit class (`none`/`session`/`external`/
+`pending_persist`/`durable`) stating what the event proves about
+persistence — in particular `commit=session` is not durable until a
+later `lock()` persists the body. See `SECURITY_MODEL.md` §4 and
+§7.8 for the full matrix; do not assume stronger guarantees.
+
 ### 4.4 Key operations
 
 The session exposes key creation, lookup, activation, rotation, revocation
