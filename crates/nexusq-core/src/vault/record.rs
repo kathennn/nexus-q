@@ -126,35 +126,55 @@ impl WrappedKeyMaterial {
         }
     }
 
-    /// Zeroizes the wrapped bytes (including spare capacity) and clears
-    /// the buffer, preserving the variant. Used by key destruction
-    /// before the allocation is released. Best effort only; see
-    /// [`Self::zeroize_in_place`].
+    /// Zeroizes the wrapped bytes and the allocation's spare capacity,
+    /// then clears the buffer, preserving the variant. Used by key
+    /// destruction before the allocation is released. Best effort
+    /// only; see [`Self::zeroize_in_place`].
     pub(crate) fn zeroize_and_clear(&mut self) {
-        self.zeroize_in_place();
         let bytes = match self {
             Self::Symmetric(b) | Self::Asymmetric(b) | Self::HardwareHandle(b) => b,
         };
-        // `Vec::zeroize` also wipes spare capacity, then clears.
-        bytes.zeroize();
+        wipe_entire_allocation(bytes);
+        bytes.clear();
         debug_assert!(bytes.is_empty());
     }
 }
 
+/// Explicitly overwrites every byte of `bytes`' allocation: first the
+/// initialized material, then the spare capacity beyond its length.
+///
+/// This does not rely on `Vec::zeroize` reaching spare capacity.
+/// Extending the length to the existing capacity
+/// initializes the spare slots with zeros (without reallocating), and
+/// the loop then zeroizes the whole allocation. The caller clears or
+/// drops the buffer afterwards, releasing an already-wiped allocation.
+/// Best effort only: copies elsewhere in memory are not reached, and
+/// no total heap zeroization is guaranteed.
+fn wipe_entire_allocation(bytes: &mut Vec<u8>) {
+    let capacity = bytes.capacity();
+    bytes.resize(capacity, 0);
+    for byte in bytes.iter_mut() {
+        byte.zeroize();
+    }
+}
+
 /// Final-lifecycle zeroization: dropping any `WrappedKeyMaterial`
-/// (including clones and values produced by deserialization) wipes the
-/// wrapped bytes and spare capacity before the allocation is released.
-/// The public variant payloads stay `Vec<u8>` for API compatibility;
-/// this `Drop` impl is what protects the final storage, not only the
-/// temporary buffer used while deserializing. Best effort only: copies
-/// made by callers, serializers, or other libraries are not reached.
+/// (including clones and values produced by deserialization)
+/// explicitly overwrites the initialized wrapped bytes and the spare
+/// capacity of its allocation (see `wipe_entire_allocation`) before
+/// the allocation is released. The public variant payloads stay
+/// `Vec<u8>` for API compatibility; this `Drop` impl is what protects
+/// the final storage, not only the temporary buffer used while
+/// deserializing. Best effort only: copies made by callers,
+/// serializers, or other libraries are not reached, and no total
+/// heap zeroization is guaranteed.
 impl Drop for WrappedKeyMaterial {
     fn drop(&mut self) {
         let bytes = match self {
             Self::Symmetric(b) | Self::Asymmetric(b) | Self::HardwareHandle(b) => b,
         };
-        // `Vec::zeroize` wipes length and spare capacity, then clears.
-        bytes.zeroize();
+        wipe_entire_allocation(bytes);
+        bytes.clear();
     }
 }
 
@@ -567,6 +587,29 @@ mod tests {
         // Length is retained so the wipe itself is observable.
         assert_eq!(material.len(), 64);
         assert!(material.bytes().iter().all(|b| *b == 0));
+    }
+
+    #[test]
+    fn final_buffer_wipe_covers_initialized_bytes_and_spare_capacity() {
+        // The exact helper `Drop` runs on the final buffer before the
+        // allocation is released. Fill both the initialized material
+        // and the spare capacity with the canary, as remnants of an
+        // earlier, longer secret would leave them.
+        let mut bytes = Vec::with_capacity(128);
+        bytes.extend_from_slice(&[CANARY; 32]);
+        for slot in bytes.spare_capacity_mut() {
+            slot.write(CANARY);
+        }
+        let capacity = bytes.capacity();
+        assert!(capacity >= 128);
+        assert_eq!(bytes.len(), 32);
+
+        wipe_entire_allocation(&mut bytes);
+
+        // The wipe extended over the whole allocation: former spare
+        // capacity is now observable and zero, not merely cleared.
+        assert_eq!(bytes.len(), capacity);
+        assert!(bytes.iter().all(|b| *b == 0));
     }
 
     #[test]
