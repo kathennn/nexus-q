@@ -571,8 +571,10 @@ Unix; `FILE_FLAG_OPEN_REPARSE_POINT` plus a reparse-attribute check
 on Windows) and the opened descriptor is verified to be the regular
 file the path names, so symlink/reparse/non-regular sidecars —
 including a path substituted concurrently — are rejected fail-closed
-instead of followed; platforms without a known no-follow open fail
-closed. Locks
+instead of followed; on Windows the descriptor/path identity check
+also fails closed when the volume serial number or file index is
+unavailable on either side; platforms without a known no-follow open
+fail closed. Locks
 are taken in vault→audit order with a bounded wait; process death
 releases them, so a leftover empty sidecar is not a stale lock.
 Appends and persists revalidate the vault generation fingerprint and

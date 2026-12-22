@@ -440,8 +440,10 @@ deleted or renamed by cooperative code; opened no-follow —
 attribute check on Windows — with the opened descriptor verified as
 the regular file the path names, so a symlink/reparse sidecar,
 including one substituted concurrently, is rejected fail-closed
-rather than followed; platforms without a known no-follow open fail
-closed)
+rather than followed; on Windows the descriptor/path identity
+check also fails closed when the volume serial number or file index
+is unavailable on either side; platforms without a known no-follow
+open fail closed)
 are locked in vault→audit order with a bounded wait, and appends and
 persists revalidate the vault generation fingerprint and the
 committed audit epoch/head before writing, failing with

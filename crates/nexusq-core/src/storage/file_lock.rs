@@ -55,27 +55,38 @@ fn o_nofollow() -> io::Result<i32> {
     {
         return Ok(0o400_000);
     }
+    // Apple platforms and the BSDs share the historical BSD value,
+    // but each family is listed separately so a value is never
+    // borrowed across operating systems without verification
+    // against that system's <sys/fcntl.h>.
     #[cfg(any(
         target_os = "macos",
         target_os = "ios",
         target_os = "tvos",
         target_os = "watchos",
-        target_os = "visionos",
-        target_os = "freebsd",
-        target_os = "dragonfly"
+        target_os = "visionos"
     ))]
     {
         return Ok(0x0100);
     }
+    #[cfg(any(target_os = "freebsd", target_os = "dragonfly"))]
+    {
+        return Ok(0x0100);
+    }
+    // OpenBSD <sys/fcntl.h>: `#define O_NOFOLLOW 0x0100`. This is
+    // NOT the illumos/Solaris value below; sharing 0x0002_0000 with
+    // OpenBSD would pass an unrelated flag and follow symlinks.
+    #[cfg(target_os = "openbsd")]
+    {
+        return Ok(0x0100);
+    }
+    // NetBSD <sys/fcntl.h>: `#define O_NOFOLLOW 0x00000100`.
     #[cfg(target_os = "netbsd")]
     {
-        return Ok(0x2000_0000);
+        return Ok(0x0100);
     }
-    #[cfg(any(
-        target_os = "openbsd",
-        target_os = "illumos",
-        target_os = "solaris"
-    ))]
+    // illumos/Solaris <sys/fcntl.h>: `#define O_NOFOLLOW 0x20000`.
+    #[cfg(any(target_os = "illumos", target_os = "solaris"))]
     {
         return Ok(0x0002_0000);
     }
@@ -99,6 +110,30 @@ fn o_nofollow() -> io::Result<i32> {
             io::ErrorKind::Unsupported,
             "no-follow sidecar open is unsupported on this platform",
         ));
+    }
+}
+
+/// Windows descriptor/path identity check, fail-closed: both the
+/// volume serial number and the file index must be present on both
+/// sides and equal. `None == None` is never treated as a match —
+/// an unavailable identifier means identity cannot be proven, so
+/// the open is rejected rather than locking a possibly substituted
+/// file.
+#[cfg(any(windows, test))]
+fn windows_identity_matches(
+    descriptor_volume: Option<u32>,
+    path_volume: Option<u32>,
+    descriptor_index: Option<u64>,
+    path_index: Option<u64>,
+) -> bool {
+    match (
+        descriptor_volume,
+        path_volume,
+        descriptor_index,
+        path_index,
+    ) {
+        (Some(dv), Some(pv), Some(di), Some(pi)) => dv == pv && di == pi,
+        _ => false,
     }
 }
 
@@ -181,8 +216,12 @@ fn open_sidecar(path: &Path) -> io::Result<fs::File> {
         {
             use std::os::windows::fs::MetadataExt;
             if path_meta.file_attributes() & 0x0000_0400 != 0
-                || meta.volume_serial_number() != path_meta.volume_serial_number()
-                || meta.file_index() != path_meta.file_index()
+                || !windows_identity_matches(
+                    meta.volume_serial_number(),
+                    path_meta.volume_serial_number(),
+                    meta.file_index(),
+                    path_meta.file_index(),
+                )
             {
                 return Err(invalid_sidecar());
             }
@@ -387,6 +426,67 @@ mod tests {
         let sidecar = dir.path().join("vault.lock");
         fs::create_dir(&sidecar).unwrap();
         assert!(lock_exclusive(&sidecar, Duration::from_millis(10)).is_err());
+    }
+
+    #[cfg(target_os = "openbsd")]
+    #[test]
+    fn openbsd_o_nofollow_value_and_symlink_rejection() {
+        // OpenBSD <sys/fcntl.h> defines O_NOFOLLOW as 0x0100, not
+        // the illumos/Solaris 0x0002_0000. With the wrong value the
+        // open would follow the symlink and lock the target.
+        assert_eq!(o_nofollow().unwrap(), 0x0100);
+        let dir = tempdir().unwrap();
+        let target = dir.path().join("target.lock");
+        let _target_guard = lock_exclusive(&target, Duration::from_secs(1))
+            .unwrap()
+            .expect("target lock");
+        let link = dir.path().join("vault.lock");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(
+            lock_exclusive(&link, Duration::from_millis(50)).is_err(),
+            "OpenBSD sidecar open must not follow a symlink to the target"
+        );
+        let dangling_target = dir.path().join("missing-target");
+        let dangling = dir.path().join("dangling.lock");
+        std::os::unix::fs::symlink(&dangling_target, &dangling).unwrap();
+        assert!(lock_exclusive(&dangling, Duration::from_millis(10)).is_err());
+        assert!(
+            !dangling_target.exists(),
+            "open must not create through the link"
+        );
+    }
+
+    #[test]
+    fn windows_identity_requires_present_matching_identifiers() {
+        // Matching identifiers on both sides: identity proven.
+        assert!(windows_identity_matches(
+            Some(7),
+            Some(7),
+            Some(42),
+            Some(42)
+        ));
+        // Distinct identifiers: substituted file, reject.
+        assert!(!windows_identity_matches(
+            Some(7),
+            Some(8),
+            Some(42),
+            Some(42)
+        ));
+        assert!(!windows_identity_matches(
+            Some(7),
+            Some(7),
+            Some(42),
+            Some(43)
+        ));
+        // Absent identifiers fail closed, including None on both
+        // sides, which must never count as equality.
+        assert!(!windows_identity_matches(None, None, None, None));
+        assert!(!windows_identity_matches(None, Some(7), Some(42), Some(42)));
+        assert!(!windows_identity_matches(Some(7), None, Some(42), Some(42)));
+        assert!(!windows_identity_matches(Some(7), Some(7), None, Some(42)));
+        assert!(!windows_identity_matches(Some(7), Some(7), Some(42), None));
+        assert!(!windows_identity_matches(None, None, Some(42), Some(42)));
+        assert!(!windows_identity_matches(Some(7), Some(7), None, None));
     }
 
     #[cfg(windows)]
