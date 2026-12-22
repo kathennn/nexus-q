@@ -43,6 +43,8 @@ skip = [
     { crate = "rand_core@0.9.5", reason = "Several workspace crates still expose rand_core 0.9 while the ML-KEM and newer RustCrypto dependencies use 0.10; migrate deliberately." },
     { crate = "syn@2.0.119", reason = "Several proc-macro dependencies still require Syn 2 while newer proc-macro dependencies use Syn 3." },
     { crate = "windows-sys@0.52.0", reason = "Required by ring 0.17.14; the remaining current dependency graph uses windows-sys 0.61." },
+    { crate = "windows-sys@0.101.0", reason = "Required by fs4 1.1.1 advisory file locks on Windows; the remaining current dependency graph uses windows-sys 0.61." },
+    { crate = "windows-link@0.101.0", reason = "Required transitively by fs4 1.1.1 through windows-sys 0.101; the remaining current dependency graph uses windows-link 0.2." },
 ]
 
 [sources]

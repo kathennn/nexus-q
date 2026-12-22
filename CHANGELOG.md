@@ -1,5 +1,43 @@
 # Changelog
 
+## Unreleased
+
+### Security
+
+- Vault sessions now enforce the Unlocked/Sealed/Compromised state matrix:
+  Sealed exposes only non-secret summaries and public verification;
+  Compromised denies reads and operations with explicit errors and durably
+  quarantines the vault file with an atomic tombstone. Backup export is
+  Unlocked-only and blocked after an audit failure.
+- Cooperative inter-process coordination uses stable advisory-lock sidecars
+  for the vault and audit log (always vault → audit), generation
+  fingerprints, committed audit-epoch/head revalidation, pending-migration
+  audit recovery, and bounded authenticated anchor-lag recovery. Advisory
+  locks do not revoke already-unlocked sessions in other processes and do
+  not cover copies, backups, snapshots, old/external writers, or network
+  filesystems.
+- Secret-bearing vault records and ML-KEM/ML-DSA secret keys are no longer
+  `Clone`; `Session::body()` was removed in favour of state-gated accessors.
+  Session/vault-body cleanup is best-effort and does not claim total heap
+  zeroization.
+- Windows vault replacement remains atomic/write-through; it does not claim
+  power-loss parity with Unix parent-directory fsync.
+
+### Changed
+
+- Breaking Rust API: state-gated reads return `Result`, list/find return
+  summaries, key detail is a material-free `KeyDetail` (Unlocked-only),
+  mutable record accessors were removed, and `Session::close_discard()`
+  was added for destructive close without persistence. Audit appends
+  deferred by lock contention queue in order and flush before later
+  events, unsealing, or lock persistence. `pending_audit_operation` is
+  an explicit optional CBOR schema extension protected from older
+  binaries by a header flag while present; unknown fields are now
+  rejected in the vault body and its nested key/identity/audit-epoch
+  records.
+- Added `fs4` (sync-only, Unix/Windows) for advisory file locks without
+  raising the Rust 1.88 MSRV.
+
 ## v4.2.0 — Hybrid TLS and classical-crypto inventory (2026-12-11)
 
 Status: published GitHub release from annotated tag `v4.2.0` at commit

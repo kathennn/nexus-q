@@ -1055,7 +1055,7 @@ mod tests {
                 + 300,
             fencing_epoch: 1,
         };
-        let signer: Arc<dyn MlDsa65Signer> = Arc::new(ca_key.clone());
+        let signer: Arc<dyn MlDsa65Signer> = Arc::new(ca_key);
         let first = EnrollmentAuthority::new_ha(
             ca_cert.clone(),
             signer.clone(),

@@ -65,10 +65,12 @@ impl Drop for TemporaryZ {
 /// `DecapsulationKey` with `{:?}` or `{:#?}` (directly, nested in another type, or in a
 /// log/error message) prints only `DecapsulationKey { .. }`.
 ///
-/// `Clone` duplicates the secret key material in memory; each copy is an independent
-/// secret that must be protected (and, with the `zeroize` feature, is zeroized on drop).
-/// Prefer moving or borrowing a key over cloning it.
-#[derive(Clone)]
+/// Deliberately not `Clone`: cloning would duplicate secret key material.
+/// Move or borrow the key instead.
+/// ```compile_fail
+/// fn assert_clone<T: Clone>() {}
+/// assert_clone::<ml_kem::DecapsulationKey<ml_kem::MlKem768>>();
+/// ```
 pub struct DecapsulationKey<P>
 where
     P: KemParams,
@@ -432,7 +434,7 @@ mod debug_redaction_test {
         // log line or error type would take).
         #[derive(Debug)]
         struct Wrapper<P: KemParams>(DecapsulationKey<P>);
-        let wrapper = Wrapper(dk.clone());
+        let wrapper = Wrapper(DecapsulationKey::<P>::from_seed(canary_seed()));
         let nested = format!("{:?}", (&wrapper,));
         assert_eq!(nested, "(Wrapper(DecapsulationKey { .. }),)");
         // Read the field directly as well: the nested value itself stays redacted.

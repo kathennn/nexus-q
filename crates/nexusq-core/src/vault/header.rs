@@ -51,6 +51,10 @@ pub const KEK_VERIFIER_LEN: usize = 32;
 /// Info string for the KEK verifier derivation.
 const KEK_VERIFIER_INFO: &[u8] = b"nexusq-kek-check";
 
+/// Header flag: body contains a pending audit operation. Older binaries
+/// require flags == 0 and therefore fail closed instead of dropping it.
+pub const FLAG_PENDING_AUDIT_OPERATION: u16 = 1;
+
 /// Identifier of the KDF algorithm used to derive the KEK.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum KdfAlgorithm {
@@ -189,7 +193,7 @@ pub struct VaultHeader {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cipher: Option<VaultCipher>,
 
-    /// Reserved flags. Must be zero.
+    /// Reserved flags; only [`FLAG_PENDING_AUDIT_OPERATION`] is defined.
     pub flags: u16,
 
     /// Key derivation parameters.
@@ -242,7 +246,7 @@ impl VaultHeader {
     #[must_use]
     pub fn is_supported(&self) -> bool {
         self.magic == MAGIC
-            && self.flags == 0
+            && matches!(self.flags, 0 | FLAG_PENDING_AUDIT_OPERATION)
             && self.kdf.is_supported()
             && match self.version {
                 1 => matches!(self.cipher, None | Some(VaultCipher::Aes256Gcm)),
@@ -406,9 +410,13 @@ mod tests {
     }
 
     #[test]
-    fn is_supported_false_for_nonzero_flags() {
+    fn is_supported_only_for_pending_audit_flag() {
         let mut h = sample_header();
-        h.flags = 1;
+        h.flags = FLAG_PENDING_AUDIT_OPERATION;
+        assert!(h.is_supported());
+        h.flags = FLAG_PENDING_AUDIT_OPERATION | 2;
+        assert!(!h.is_supported());
+        h.flags = 2;
         assert!(!h.is_supported());
     }
 

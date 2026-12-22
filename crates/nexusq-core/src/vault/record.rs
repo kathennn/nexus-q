@@ -59,7 +59,13 @@ pub enum RecordValidationError {
 /// The three variants describe *what kind* of material is stored, so
 /// that the vault can apply the right size and shape checks without
 /// having to know the algorithm in advance.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Deliberately not `Clone`:
+/// ```compile_fail
+/// fn assert_clone<T: Clone>() {}
+/// assert_clone::<nexusq_core::vault::WrappedKeyMaterial>();
+/// ```
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
 pub enum WrappedKeyMaterial {
     /// Symmetric key material (AES, ChaCha20).
     ///
@@ -89,9 +95,9 @@ thread_local! {
 }
 
 impl WrappedKeyMaterial {
-    /// Returns the wrapped bytes, whatever the variant.
+    /// Returns the wrapped bytes to crate-internal operations only.
     #[must_use]
-    pub fn bytes(&self) -> &[u8] {
+    pub(crate) fn bytes(&self) -> &[u8] {
         match self {
             Self::Symmetric(b) | Self::Asymmetric(b) | Self::HardwareHandle(b) => b,
         }
@@ -222,13 +228,20 @@ impl std::fmt::Debug for WrappedKeyMaterial {
 }
 
 /// A key in the vault: metadata plus wrapped material.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Deliberately not `Clone`:
+/// ```compile_fail
+/// fn assert_clone<T: Clone>() {}
+/// assert_clone::<nexusq_core::vault::KeyRecord>();
+/// ```
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct KeyRecord {
     /// Everything the vault knows about the key, except the material.
-    pub metadata: KeyMetadata,
+    pub(crate) metadata: KeyMetadata,
 
     /// The key material, wrapped under the vault's KEK.
-    pub material: WrappedKeyMaterial,
+    pub(crate) material: WrappedKeyMaterial,
 
     /// The public half of the key, if the algorithm has one.
     ///
@@ -238,7 +251,7 @@ pub struct KeyRecord {
     ///
     /// `None` for symmetric algorithms, which have no public half.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub public_key_bytes: Option<Vec<u8>>,
+    pub(crate) public_key_bytes: Option<Vec<u8>>,
 }
 
 /// Manual `Debug`: metadata is shown, wrapped material is redacted by
@@ -288,6 +301,41 @@ impl KeyRecord {
     #[must_use]
     pub fn public_key_bytes(&self) -> Option<&[u8]> {
         self.public_key_bytes.as_deref()
+    }
+
+    /// Returns non-secret key metadata.
+    #[must_use]
+    pub fn metadata(&self) -> &KeyMetadata {
+        &self.metadata
+    }
+
+    pub(crate) fn wipe(&mut self) {
+        self.material.zeroize_and_clear();
+        if let Some(public) = &mut self.public_key_bytes {
+            public.zeroize();
+        }
+        self.public_key_bytes = None;
+        self.metadata.created_by.zeroize();
+        if let Some(owner) = &mut self.metadata.owner {
+            owner.zeroize();
+        }
+        self.metadata.owner = None;
+        self.metadata.attestation = None;
+    }
+
+    pub(crate) fn deep_copy_for_replacement(&self) -> Self {
+        let material = match &self.material {
+            WrappedKeyMaterial::Symmetric(bytes) => WrappedKeyMaterial::Symmetric(bytes.clone()),
+            WrappedKeyMaterial::Asymmetric(bytes) => WrappedKeyMaterial::Asymmetric(bytes.clone()),
+            WrappedKeyMaterial::HardwareHandle(bytes) => {
+                WrappedKeyMaterial::HardwareHandle(bytes.clone())
+            }
+        };
+        Self {
+            metadata: self.metadata.clone(),
+            material,
+            public_key_bytes: self.public_key_bytes.clone(),
+        }
     }
 
     /// Returns the key's id.
@@ -463,7 +511,7 @@ mod tests {
     fn record_is_cloneable() {
         let md = sample_metadata();
         let record = KeyRecord::new(md, WrappedKeyMaterial::Asymmetric(vec![0u8; 64]));
-        let cloned = record.clone();
+        let cloned = record.deep_copy_for_replacement();
         assert_eq!(cloned.key_id(), record.key_id());
         assert_eq!(cloned.material, record.material);
     }

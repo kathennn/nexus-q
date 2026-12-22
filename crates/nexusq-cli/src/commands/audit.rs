@@ -22,7 +22,7 @@ pub fn run(command: AuditCommand, global: &GlobalOptions) -> Result<(), CliError
 fn verify(args: AuditVerifyArgs, global: &GlobalOptions) -> Result<(), CliError> {
     let session = unlock_session(&args.vault, args.password_file.as_deref())?;
     let configured = session
-        .audit_dir()
+        .audit_dir()?
         .ok_or_else(|| CliError::Integrity("vault has no configured audit directory".into()))?;
     let configured_path = if std::path::Path::new(configured).is_absolute() {
         std::path::PathBuf::from(configured)

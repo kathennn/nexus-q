@@ -86,6 +86,15 @@ pub struct AuditLog {
     config: AuditLogConfig,
     keyring: BTreeMap<[u8; KEY_EPOCH_ID_LEN], Zeroizing<[u8; 32]>>,
     current_epoch: [u8; KEY_EPOCH_ID_LEN],
+    poisoned: bool,
+}
+
+/// Authenticated tail state read from disk without recovery writes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AuditTail {
+    pub epoch: [u8; KEY_EPOCH_ID_LEN],
+    pub head: Option<Vec<u8>>,
+    pub number: u32,
 }
 
 impl AuditLog {
@@ -174,6 +183,7 @@ impl AuditLog {
             config,
             keyring,
             current_epoch: *current_epoch,
+            poisoned: false,
         };
         if !log.anchor_path().exists() {
             if existing.is_empty() {
@@ -200,6 +210,94 @@ impl AuditLog {
     #[must_use]
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    pub(crate) fn current_epoch(&self) -> [u8; KEY_EPOCH_ID_LEN] {
+        self.current_epoch
+    }
+    pub(crate) fn tail_epoch(&self) -> [u8; KEY_EPOCH_ID_LEN] {
+        *self.current.key_epoch_id()
+    }
+    pub(crate) fn is_poisoned(&self) -> bool {
+        self.poisoned
+    }
+    pub(crate) fn wipe_keys(&mut self) {
+        for key in self.keyring.values_mut() {
+            key.zeroize();
+        }
+        self.keyring.clear();
+        self.current.set_auth_key(&[0u8; 32]);
+        self.poisoned = true;
+    }
+
+    /// Reads and authenticates the on-disk tail. If the tail epoch is
+    /// not in `keys`, returns its epoch/head without authenticating it
+    /// so callers can classify a stale session; no recovery/write occurs.
+    pub(crate) fn inspect_tail(
+        dir: &Path,
+        keys: &[([u8; KEY_EPOCH_ID_LEN], [u8; 32])],
+    ) -> Result<Option<AuditTail>, DbError> {
+        let segments = find_segments(dir)?;
+        let Some((number, _path)) = segments.last() else {
+            return Ok(None);
+        };
+        let mut expected_prev = super::audit_event::GENESIS_HASH;
+        for (segment_number, segment_path) in &segments {
+            let mut segment = AuditSegment::open(segment_path)?;
+            let epoch = *segment.key_epoch_id();
+            let head = segment.events().last().map(|event| event.hash.clone());
+            if segment_number == number {
+                if let Some((_, key)) = keys.iter().find(|(id, _)| id == &epoch) {
+                    segment.set_auth_key(key);
+                    segment.verify()?;
+                    if *segment.prev_segment() != expected_prev {
+                        return Err(DbError::RecordCrcMismatch);
+                    }
+                }
+                return Ok(Some(AuditTail {
+                    epoch,
+                    head,
+                    number: *number,
+                }));
+            }
+            let Some((_, key)) = keys.iter().find(|(id, _)| id == segment.key_epoch_id()) else {
+                return Err(DbError::AuditAnchorMismatch);
+            };
+            segment.set_auth_key(key);
+            segment.verify()?;
+            if *segment.prev_segment() != expected_prev {
+                return Err(DbError::RecordCrcMismatch);
+            }
+            expected_prev = segment.segment_hash()?;
+        }
+        Ok(None)
+    }
+
+    /// Whether any authenticated event context contains `needle`.
+    pub(crate) fn contains_context(&self, needle: &[u8]) -> Result<bool, DbError> {
+        let segments = find_segments(&self.dir)?;
+        let mut expected_prev = super::audit_event::GENESIS_HASH;
+        for (_, path) in segments {
+            let mut segment = AuditSegment::open(&path)?;
+            let key = self
+                .keyring
+                .get(segment.key_epoch_id())
+                .ok_or(DbError::AuditAnchorMismatch)?;
+            segment.set_auth_key(key);
+            segment.verify()?;
+            if *segment.prev_segment() != expected_prev {
+                return Err(DbError::RecordCrcMismatch);
+            }
+            if segment
+                .events()
+                .iter()
+                .any(|event| event.context.windows(needle.len()).any(|w| w == needle))
+            {
+                return Ok(true);
+            }
+            expected_prev = segment.segment_hash()?;
+        }
+        Ok(false)
     }
 
     /// Returns the identifier of the current segment.
@@ -307,15 +405,24 @@ impl AuditLog {
         timestamp: Timestamp,
         spec: AuditEventSpec,
     ) -> Result<&AuditEvent, DbError> {
-        if self.current.len() >= self.config.max_events {
-            self.rotate()?;
+        if self.poisoned {
+            return Err(DbError::AuditAnchorMismatch);
         }
-
-        self.current.append(timestamp, spec)?;
-        // Persist immediately: no buffering. The authenticated tail
-        // commitment is updated only after the segment is durable.
-        self.current.save(&self.current_path)?;
-        self.persist_anchor()?;
+        let result = (|| {
+            if self.current.len() >= self.config.max_events {
+                self.rotate()?;
+            }
+            self.current.append(timestamp, spec)?;
+            self.current.save(&self.current_path)?;
+            self.persist_anchor()?;
+            Ok::<(), DbError>(())
+        })();
+        if let Err(error) = result {
+            // In-memory segment may contain an event that did not reach
+            // disk (or vice versa); never reuse this instance.
+            self.poisoned = true;
+            return Err(error);
+        }
         Ok(self.current.events().last().expect("just appended"))
     }
 
@@ -394,7 +501,8 @@ impl AuditLog {
             timestamp,
             AuditEventSpec::new(EventType::KeyRotated)
                 .with_actor("vault")
-                .with_subject(hex::encode(epoch)),
+                .with_subject(hex::encode(epoch))
+                .with_context(b"commit=durable".to_vec()),
         )?;
         // Persist the transition event with the new segment so recovery
         // never exposes a committed epoch switch without its audit record.
@@ -468,11 +576,17 @@ impl AuditLog {
         // Reserve the temporary file atomically; never overwrite a
         // pre-existing attacker/concurrent-writer path.
         let (tmp, mut file) = create_unique_temp_file(&self.anchor_path())?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
+        if let Err(error) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
+            drop(file);
+            let _ = fs::remove_file(&tmp);
+            return Err(DbError::Io(error));
+        }
         drop(file);
-        replace_file(&tmp, &self.anchor_path())?;
-        sync_parent_dir(&self.anchor_path())?;
+        if let Err(error) = replace_file(&tmp, &self.anchor_path()) {
+            let _ = fs::remove_file(&tmp);
+            return Err(DbError::Io(error));
+        }
+        let _ = sync_parent_dir(&self.anchor_path())?;
         Ok(())
     }
 
@@ -544,7 +658,13 @@ impl AuditLog {
         } else {
             false
         };
-        if (!current_anchor && !interrupted_epoch_switch)
+        let one_event_lag = number == self.current_number
+            && epoch == *self.current.key_epoch_id()
+            && self
+                .current
+                .hash_without_last_event()
+                .is_some_and(|hash| bool::from(segment_hash.ct_eq(&hash)));
+        if (!current_anchor && !interrupted_epoch_switch && !one_event_lag)
             || !bool::from(stored_mac.ct_eq(&expected_mac))
         {
             return Err(DbError::AuditAnchorMismatch);

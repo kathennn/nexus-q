@@ -888,7 +888,7 @@ mod tests {
         let revoked_serial = SerialNumber::from(42u32);
         let service = OcspService::new_ha(
             issuer.clone(),
-            key.clone(),
+            SigningKey::<MlDsa65>::from_seed(key.as_seed()),
             RevocationStore::new(),
             7,
             coordinator.clone(),

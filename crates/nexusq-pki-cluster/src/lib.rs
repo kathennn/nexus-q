@@ -1088,7 +1088,7 @@ mod tests {
         let authority = Arc::new(
             EnrollmentAuthority::new_ha(
                 cert.clone(),
-                Arc::new(key.clone()),
+                Arc::new(SigningKey::<MlDsa65>::from_seed(key.as_seed())),
                 policy,
                 10,
                 coordinator.clone(),

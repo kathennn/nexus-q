@@ -453,7 +453,7 @@ impl StorageDb {
             let _ = fs::remove_file(&tmp);
             return Err(DbError::Io(error));
         }
-        sync_parent_dir(path)?;
+        let _ = sync_parent_dir(path)?;
         Ok(())
     }
 }

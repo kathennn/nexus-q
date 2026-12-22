@@ -7,6 +7,7 @@
 //! See ADR 0004.
 
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroize;
 
 use crate::vault::lifecycle::RevokeReason;
 use crate::vault::{KeyId, Timestamp};
@@ -45,43 +46,107 @@ pub struct IdentityMetadata {
 
 /// A durable NEXUS-Q identity.
 ///
+/// Deliberately not `Clone`:
+/// ```compile_fail
+/// fn assert_clone<T: Clone>() {}
+/// assert_clone::<nexusq_core::identity::Identity>();
+/// ```
+///
 /// The identity carries references to its keys but not the keys
 /// themselves; those live in the vault as separate [`KeyRecord`]s.
 ///
 /// [`KeyRecord`]: crate::vault::KeyRecord
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Identity {
     /// Unique identifier. Never changes, even across key rotation.
-    pub id: IdentityId,
+    pub(crate) id: IdentityId,
 
     /// The key that signs documents on behalf of this identity.
     /// Always present.
-    pub signing_key: KeyId,
+    pub(crate) signing_key: KeyId,
 
     /// All signing keys ever assigned to this identity, in rotation order.
     /// This lets long-lived credentials bind to the exact historical key.
     #[serde(default)]
-    pub signing_key_history: Vec<KeyId>,
+    pub(crate) signing_key_history: Vec<KeyId>,
 
     /// PQ credential signing key. New identities use ML-DSA-65 here.
     #[serde(default)]
-    pub credential_signing_key: Option<KeyId>,
+    pub(crate) credential_signing_key: Option<KeyId>,
 
     /// Historical credential signing keys, including legacy Ed25519 keys.
     #[serde(default)]
-    pub credential_signing_key_history: Vec<KeyId>,
+    pub(crate) credential_signing_key_history: Vec<KeyId>,
 
     /// Optional key that decrypts messages sent to this identity.
-    pub encryption_key: Option<KeyId>,
+    pub(crate) encryption_key: Option<KeyId>,
 
     /// Optional key used for KEM-based key agreement.
-    pub key_agreement_key: Option<KeyId>,
+    pub(crate) key_agreement_key: Option<KeyId>,
 
     /// Metadata about the identity.
-    pub metadata: IdentityMetadata,
+    pub(crate) metadata: IdentityMetadata,
 }
 
 impl Identity {
+    /// Identity identifier.
+    #[must_use]
+    pub fn id(&self) -> &IdentityId {
+        &self.id
+    }
+    /// Signing key reference.
+    #[must_use]
+    pub fn signing_key(&self) -> &KeyId {
+        &self.signing_key
+    }
+    /// Credential signing key reference, if present.
+    #[must_use]
+    pub fn credential_signing_key(&self) -> Option<&KeyId> {
+        self.credential_signing_key.as_ref()
+    }
+    /// Encryption key reference, if present.
+    #[must_use]
+    pub fn encryption_key(&self) -> Option<&KeyId> {
+        self.encryption_key.as_ref()
+    }
+    /// Key-agreement key reference, if present.
+    #[must_use]
+    pub fn key_agreement_key(&self) -> Option<&KeyId> {
+        self.key_agreement_key.as_ref()
+    }
+    /// Identity metadata (label/creator are sensitive; callers gate state).
+    #[must_use]
+    pub fn metadata(&self) -> &IdentityMetadata {
+        &self.metadata
+    }
+
+    pub(crate) fn wipe(&mut self) {
+        self.metadata.created_by.zeroize();
+        if let Some(label) = &mut self.metadata.label {
+            label.zeroize();
+        }
+        self.metadata.label = None;
+        self.signing_key_history.clear();
+        self.credential_signing_key_history.clear();
+        self.credential_signing_key = None;
+        self.encryption_key = None;
+        self.key_agreement_key = None;
+    }
+
+    pub(crate) fn deep_copy_for_replacement(&self) -> Self {
+        Self {
+            id: self.id.clone(),
+            signing_key: self.signing_key.clone(),
+            signing_key_history: self.signing_key_history.clone(),
+            credential_signing_key: self.credential_signing_key.clone(),
+            credential_signing_key_history: self.credential_signing_key_history.clone(),
+            encryption_key: self.encryption_key.clone(),
+            key_agreement_key: self.key_agreement_key.clone(),
+            metadata: self.metadata.clone(),
+        }
+    }
+
     /// Returns `true` if the identity is currently active.
     #[must_use]
     pub fn is_active(&self) -> bool {
@@ -231,9 +296,9 @@ mod tests {
     }
 
     #[test]
-    fn identity_is_cloneable_and_eq() {
+    fn identity_eq_compares_all_fields() {
         let id = sample_identity();
-        let cloned = id.clone();
-        assert_eq!(id, cloned);
+        let other = id.deep_copy_for_replacement();
+        assert_eq!(id, other);
     }
 }

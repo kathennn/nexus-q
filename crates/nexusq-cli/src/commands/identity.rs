@@ -46,19 +46,19 @@ fn list(args: IdentityListArgs, global: &GlobalOptions) -> Result<(), CliError> 
     let mut json_entries = Vec::new();
     let mut human_lines = Vec::new();
 
-    for identity in session.list_identities() {
-        let md = &identity.metadata;
+    for identity in session.identity_records()? {
+        let md = identity.metadata();
         json_entries.push(json!({
-            "identity_id": identity.id.as_str(),
+            "identity_id": identity.id().as_str(),
             "label": md.label,
             "status": md.status.as_str(),
             "version": md.version,
-            "signing_key": identity.signing_key.as_str(),
+            "signing_key": identity.signing_key().as_str(),
             "created_at": md.created_at.as_secs(),
         }));
         human_lines.push(format!(
             "{:40}  {:12}  {:10}  v{}",
-            identity.id.as_str(),
+            identity.id().as_str(),
             md.label.as_deref().unwrap_or("-"),
             md.status.as_str(),
             md.version,

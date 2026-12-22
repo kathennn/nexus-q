@@ -77,8 +77,8 @@ fn cross_configuration_artifacts() {
                 let session = vault
                     .unlock(VAULT_PASSWORD)
                     .expect("reader configuration must unlock the writer's vault");
-                assert_eq!(session.identity_count(), 1);
-                assert_eq!(session.key_count(), 2);
+                assert_eq!(session.identity_count().unwrap(), 1);
+                assert_eq!(session.key_count().unwrap(), 2);
 
                 let identity_text = fs::read_to_string(identity_sidecar(Path::new(&path)))
                     .expect("writer must have stored the test identity identifier");

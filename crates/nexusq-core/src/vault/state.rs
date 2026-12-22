@@ -24,9 +24,10 @@
 //!
 //! ## Where the state lives
 //!
-//! The state is in-memory only. It is not persisted: a vault file has
-//! no "compromised" flag. Re-opening the file starts a fresh LOCKED
-//! vault; unlocking it starts a fresh UNLOCKED session.
+//! The session state is in-memory only, with one durable exception:
+//! marking a session compromised atomically replaces the vault file
+//! with a quarantine tombstone, so re-opening it fails closed instead
+//! of starting a fresh session. Sealed/unlocked are not persisted.
 //!
 //! See `docs/SECURITY_MODEL.md` §4.1.
 

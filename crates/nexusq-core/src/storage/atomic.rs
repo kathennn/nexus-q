@@ -51,25 +51,44 @@ pub(crate) fn replace_file(source: &Path, destination: &Path) -> io::Result<()> 
     }
 }
 
-/// Flushes the containing directory after a rename where the platform supports it.
-pub(crate) fn sync_parent_dir(path: &Path) -> io::Result<()> {
+/// Durability actually achieved for a rename, by platform.
+///
+/// Unix can fsync the parent directory. Windows has no general
+/// equivalent; `replace_file` there uses `MOVEFILE_WRITE_THROUGH`, so
+/// the guarantee is atomic replacement plus write-through completion,
+/// without a claim of power-loss parity with Unix directory fsync.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RenameDurability {
+    /// Parent directory was synced after the rename (Unix).
+    DirectorySynced,
+    /// Replacement was write-through; no directory sync exists (Windows/other).
+    #[cfg_attr(unix, allow(dead_code))]
+    WriteThroughOnly,
+}
+
+/// Flushes the containing directory after a rename.
+///
+/// On Unix an `Unsupported` directory sync is an error in critical
+/// persistence paths: callers promise durability only when this
+/// succeeds. On Windows this reports [`RenameDurability::WriteThroughOnly`]
+/// instead of pretending to be equivalent.
+pub(crate) fn sync_parent_dir(path: &Path) -> io::Result<RenameDurability> {
     #[cfg(unix)]
     {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            match fs::File::open(parent)?.sync_all() {
-                Ok(()) => {}
-                Err(error) if error.kind() == io::ErrorKind::Unsupported => {}
-                Err(error) => return Err(error),
-            }
-        }
+        // A bare filename (`vault.nqv`) has parent `""`, meaning the
+        // current directory; it must still be synced.
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        fs::File::open(parent)?.sync_all()?;
+        Ok(RenameDurability::DirectorySynced)
     }
     #[cfg(not(unix))]
     {
         let _ = path;
+        Ok(RenameDurability::WriteThroughOnly)
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -89,5 +108,16 @@ mod tests {
 
         assert_eq!(fs::read(&destination).unwrap(), b"new contents");
         assert!(!source.exists());
+    }
+
+    #[test]
+    fn sync_parent_dir_handles_bare_filename() {
+        // Parent of a bare filename is "", meaning "."; it must be
+        // synced, not skipped while claiming DirectorySynced.
+        #[cfg(unix)]
+        assert_eq!(
+            sync_parent_dir(std::path::Path::new("vault.nqv")).unwrap(),
+            RenameDurability::DirectorySynced
+        );
     }
 }

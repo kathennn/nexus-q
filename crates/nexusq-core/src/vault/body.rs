@@ -25,7 +25,14 @@ use crate::policy::PolicySet;
 
 /// One retained audit authentication key. The key material is serialized only
 /// inside the AEAD-encrypted vault body and is redacted from debug output.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Deliberately not `Clone`:
+/// ```compile_fail
+/// fn assert_clone<T: Clone>() {}
+/// assert_clone::<nexusq_core::vault::body::AuditKeyEpoch>();
+/// ```
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AuditKeyEpoch {
     id: [u8; 16],
     /// Final storage is zeroizing, not only the deserialization buffer.
@@ -59,6 +66,36 @@ impl std::fmt::Debug for AuditKeyEpoch {
             .field("key", &"[REDACTED]")
             .finish()
     }
+}
+
+/// Kind of audit operation whose durable intention is stored in the body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PendingAuditOperationKind {
+    /// A cipher migration committed before its audit event.
+    #[serde(rename = "migration_performed")]
+    MigrationPerformed,
+}
+
+/// Durable intention to append an audit event for a committed change.
+///
+/// This is an explicit extension of the serialized `VaultBody` schema.
+/// It is omitted when `None`, so older bodies and golden encodings are
+/// unchanged. While present, the vault header carries
+/// `FLAG_PENDING_AUDIT_OPERATION`, causing older binaries to fail closed
+/// instead of silently dropping this field on rewrite.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PendingAuditOperation {
+    /// Random operation identifier used for idempotent recovery.
+    pub op_id: [u8; 16],
+    /// Operation kind.
+    pub kind: PendingAuditOperationKind,
+    /// Source cipher identifier.
+    pub from_cipher: String,
+    /// Destination cipher identifier.
+    pub to_cipher: String,
+    /// When the committed operation was initiated.
+    pub initiated_at: Timestamp,
 }
 
 /// Current body schema version.
@@ -101,17 +138,24 @@ pub struct VaultMetadata {
 }
 
 /// The decrypted content of a vault file.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Secret-bearing and deliberately not `Clone`:
+/// ```compile_fail
+/// fn assert_clone<T: Clone>() {}
+/// assert_clone::<nexusq_core::vault::VaultBody>();
+/// ```
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct VaultBody {
     /// Metadata about the vault.
-    pub metadata: VaultMetadata,
+    pub(crate) metadata: VaultMetadata,
 
     /// All key records in the vault.
     ///
     /// Order is not significant; the vault looks up keys by
     /// [`crate::vault::KeyId`]. The vector is used for enumeration and
     /// serialization.
-    pub keys: Vec<KeyRecord>,
+    pub(crate) keys: Vec<KeyRecord>,
 
     /// All identities in the vault.
     ///
@@ -120,7 +164,7 @@ pub struct VaultBody {
     /// deserialization so vaults written before identities existed
     /// keep loading.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub identities: Vec<Identity>,
+    pub(crate) identities: Vec<Identity>,
 
     /// Access control policies for this vault.
     ///
@@ -132,7 +176,7 @@ pub struct VaultBody {
     /// The field is optional on deserialization for the same reason
     /// as `identities`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub policies: Option<PolicySet>,
+    pub(crate) policies: Option<PolicySet>,
 
     /// Directory that holds this vault's audit log, if any.
     ///
@@ -144,20 +188,23 @@ pub struct VaultBody {
     /// the vault file, so a vault can be moved together with its
     /// audit log without editing the configuration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub audit_dir: Option<String>,
+    pub(crate) audit_dir: Option<String>,
     /// HMAC-authenticated audit-event hash recorded at the last successful vault persistence.
     /// This encrypted vault-side anchor detects rollback or truncation before that state.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub audit_anchor: Option<Vec<u8>>,
+    pub(crate) audit_anchor: Option<Vec<u8>>,
     /// SHA3-256 identifiers of individually revoked credentials.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub revoked_credentials: Vec<Vec<u8>>,
+    pub(crate) revoked_credentials: Vec<Vec<u8>>,
     /// Retained audit authentication epochs, encrypted at rest with the vault body.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub audit_key_epochs: Vec<AuditKeyEpoch>,
+    pub(crate) audit_key_epochs: Vec<AuditKeyEpoch>,
     /// Epoch used for newly appended audit events. Missing means legacy KEK-derived epoch 0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub audit_current_epoch: Option<[u8; 16]>,
+    pub(crate) audit_current_epoch: Option<[u8; 16]>,
+    /// Committed operation awaiting its audit event, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) pending_audit_operation: Option<PendingAuditOperation>,
 }
 
 /// Manual `Debug`: key records and audit epochs redact their own
@@ -176,6 +223,7 @@ impl std::fmt::Debug for VaultBody {
             .field("revoked_credentials", &self.revoked_credentials.len())
             .field("audit_key_epochs", &self.audit_key_epochs)
             .field("audit_current_epoch", &self.audit_current_epoch)
+            .field("pending_audit_operation", &self.pending_audit_operation)
             .finish()
     }
 }
@@ -194,6 +242,7 @@ impl VaultBody {
             revoked_credentials: Vec::new(),
             audit_key_epochs: Vec::new(),
             audit_current_epoch: None,
+            pending_audit_operation: None,
         }
     }
 
@@ -229,6 +278,100 @@ impl VaultBody {
     /// Finds an identity by its id, mutably.
     pub fn find_identity_mut(&mut self, id: &crate::identity::IdentityId) -> Option<&mut Identity> {
         self.identities.iter_mut().find(|i| &i.id == id)
+    }
+}
+
+impl VaultBody {
+    /// Best-effort wipe of sensitive in-memory material, in body-first
+    /// order. Wrapped material and audit keys are overwritten; metadata
+    /// strings and identifiers are cleared. Copies elsewhere in memory
+    /// are not reached and no total heap zeroization is claimed.
+    pub(crate) fn wipe(&mut self) {
+        #[cfg(test)]
+        BODY_WIPE_CALLS.with(|calls| calls.set(calls.get() + 1));
+        for epoch in &mut self.audit_key_epochs {
+            epoch.key.zeroize();
+        }
+        self.audit_key_epochs.clear();
+        for record in &mut self.keys {
+            record.wipe();
+        }
+        self.keys.clear();
+        for identity in &mut self.identities {
+            identity.wipe();
+        }
+        self.identities.clear();
+        if let Some(anchor) = &mut self.audit_anchor {
+            anchor.zeroize();
+        }
+        self.audit_anchor = None;
+        for revoked in &mut self.revoked_credentials {
+            revoked.zeroize();
+        }
+        self.revoked_credentials.clear();
+        self.metadata.vault_id.zeroize();
+        self.metadata.created_by.zeroize();
+        if let Some(label) = &mut self.metadata.label {
+            label.zeroize();
+        }
+        self.metadata.label = None;
+        if let Some(dir) = &mut self.audit_dir {
+            dir.zeroize();
+        }
+        self.audit_dir = None;
+        self.policies = None;
+        self.pending_audit_operation = None;
+        self.audit_current_epoch = None;
+    }
+
+    /// Explicit deep copy for the two operations that must construct a
+    /// complete replacement body before atomic publication (backup and
+    /// cipher migration). This is deliberately not `Clone`: copying
+    /// wrapped/audit material is visible at the call site.
+    pub(crate) fn deep_copy_for_replacement(&self) -> Self {
+        Self {
+            metadata: self.metadata.clone(),
+            keys: self
+                .keys
+                .iter()
+                .map(KeyRecord::deep_copy_for_replacement)
+                .collect(),
+            identities: self
+                .identities
+                .iter()
+                .map(Identity::deep_copy_for_replacement)
+                .collect(),
+            policies: self.policies.clone(),
+            audit_dir: self.audit_dir.clone(),
+            audit_anchor: self.audit_anchor.clone(),
+            revoked_credentials: self.revoked_credentials.clone(),
+            audit_key_epochs: self
+                .audit_key_epochs
+                .iter()
+                .map(|epoch| AuditKeyEpoch {
+                    id: epoch.id,
+                    key: Zeroizing::new(epoch.key.to_vec()),
+                })
+                .collect(),
+            audit_current_epoch: self.audit_current_epoch,
+            pending_audit_operation: self.pending_audit_operation.clone(),
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static BODY_WIPE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn body_wipe_calls() -> usize {
+    BODY_WIPE_CALLS.with(|calls| calls.get())
+}
+
+impl Drop for VaultBody {
+    fn drop(&mut self) {
+        self.wipe();
     }
 }
 
@@ -312,10 +455,28 @@ mod tests {
     }
 
     #[test]
-    fn body_is_cloneable_and_eq() {
+    fn body_eq_and_pending_none_golden_shape() {
         let body = VaultBody::new(sample_metadata());
-        let cloned = body.clone();
-        assert_eq!(body, cloned);
+        let other = VaultBody::new(sample_metadata());
+        assert_eq!(body, other);
+        assert!(body.pending_audit_operation.is_none());
+    }
+
+    #[test]
+    fn unknown_body_field_is_rejected() {
+        #[derive(Serialize)]
+        struct FutureBody {
+            metadata: VaultMetadata,
+            keys: Vec<KeyRecord>,
+            future_field: u8,
+        }
+        let encoded = crate::vault::serde_helpers::to_vec(&FutureBody {
+            metadata: sample_metadata(),
+            keys: Vec::new(),
+            future_field: 1,
+        })
+        .unwrap();
+        assert!(crate::vault::serde_helpers::from_slice::<VaultBody>(&encoded).is_err());
     }
 
     #[test]
@@ -328,10 +489,9 @@ mod tests {
 
         // Before identities, policies and audit anchors were added, the body
         // contained only metadata and keys. Keep that serialized shape readable.
-        let current = VaultBody::new(sample_metadata());
         let legacy = LegacyVaultBody {
-            metadata: current.metadata,
-            keys: current.keys,
+            metadata: sample_metadata(),
+            keys: Vec::new(),
         };
         let encoded = crate::vault::serde_helpers::to_vec(&legacy).unwrap();
         let decoded: VaultBody = crate::vault::serde_helpers::from_slice(&encoded).unwrap();

@@ -30,8 +30,8 @@ fn generate(args: KeyGenerateArgs, global: &GlobalOptions) -> Result<(), CliErro
             session.activate_key(&key_id)?;
         }
         let status = session
-            .find_key(&key_id)
-            .map(|r| r.status())
+            .find_key(&key_id)?
+            .map(|r| r.status)
             .unwrap_or(KeyStatus::Generated);
         Ok((key_id, status))
     })?;
@@ -61,8 +61,8 @@ fn list(args: KeyListArgs, global: &GlobalOptions) -> Result<(), CliError> {
 
     let mut json_entries = Vec::new();
     let mut human_lines = Vec::new();
-    for record in session.list_keys() {
-        let md = &record.metadata;
+    for record in session.key_records()? {
+        let md = record.metadata();
         json_entries.push(json!({
             "key_id": md.key_id.as_str(),
             "algorithm": md.algorithm.as_str(),
@@ -102,9 +102,9 @@ fn info(args: KeyInfoArgs, global: &GlobalOptions) -> Result<(), CliError> {
 
     let session = unlock_session(&args.vault, args.password_file.as_deref())?;
     let record = session
-        .find_key(&key_id)
+        .key_record(&key_id)?
         .ok_or_else(|| CliError::Generic(format!("key not found: {}", key_id.as_str())))?;
-    let md = &record.metadata;
+    let md = record.metadata();
 
     let public_key_hex = record
         .public_key_bytes()

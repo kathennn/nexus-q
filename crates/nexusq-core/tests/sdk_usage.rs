@@ -67,10 +67,10 @@ fn full_workflow_through_the_public_api() {
 
     let vault = Vault::open(&vault_path).unwrap();
     let session = vault.unlock(b"password").unwrap();
-    assert_eq!(session.key_count(), 3); // identity key + PQ credential key + test signing key
-    assert_eq!(session.identity_count(), 1);
-    assert!(session.policies().is_some());
-    assert!(session.audit_dir().is_some());
+    assert_eq!(session.key_count().unwrap(), 3); // identity key + PQ credential key + test signing key
+    assert_eq!(session.identity_count().unwrap(), 1);
+    assert!(session.policies().unwrap().is_some());
+    assert!(session.audit_dir().unwrap().is_some());
 
     // Verify the authenticated audit chain.
     session.verify_audit().unwrap();

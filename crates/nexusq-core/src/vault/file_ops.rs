@@ -128,6 +128,21 @@ pub fn encrypt_file_with_key_and_cipher(
     key_record: &KeyRecord,
     metadata: Vec<u8>,
 ) -> Result<PathBuf, EnvelopeError> {
+    let output = encrypted_path_for(input.as_ref());
+    encrypt_file_with_key_and_cipher_to(input, &output, vault_cipher, kek, key_record, metadata)?;
+    Ok(output)
+}
+
+/// Explicit-output variant so `Session` can produce to a temp path,
+/// append the audit event, and only then publish to the destination.
+pub(crate) fn encrypt_file_with_key_and_cipher_to(
+    input: impl AsRef<Path>,
+    output: &Path,
+    vault_cipher: VaultCipher,
+    kek: &[u8],
+    key_record: &KeyRecord,
+    metadata: Vec<u8>,
+) -> Result<(), EnvelopeError> {
     let input = input.as_ref();
     let plaintext = super::serde_helpers::read_sensitive_file(input, None)?;
     let envelope_bytes = envelope::build_envelope_with_vault_cipher(
@@ -137,9 +152,8 @@ pub fn encrypt_file_with_key_and_cipher(
         &plaintext,
         metadata,
     )?;
-    let output = encrypted_path_for(input);
-    write_new_atomic(&output, &envelope_bytes)?;
-    Ok(output)
+    write_new_atomic(output, &envelope_bytes)?;
+    Ok(())
 }
 
 /// Opens a vault-mode envelope file and writes the plaintext to
@@ -151,20 +165,20 @@ pub fn encrypt_file_with_key_and_cipher(
 /// written, [`EnvelopeError::KeyNotFound`] if `lookup` returns `None`
 /// for the envelope's KeyId, or another envelope error if decryption
 /// fails.
-pub fn decrypt_file_with_key<F>(
+pub fn decrypt_file_with_key<'a, F>(
     input: impl AsRef<Path>,
     output: impl AsRef<Path>,
     kek: &[u8],
     lookup: F,
 ) -> Result<(), EnvelopeError>
 where
-    F: FnOnce(&KeyId) -> Option<KeyRecord>,
+    F: FnOnce(&KeyId) -> Option<&'a KeyRecord>,
 {
     decrypt_file_with_key_and_cipher(input, output, VaultCipher::Aes256Gcm, kek, lookup)
 }
 
 /// Decrypts a file unwrapping the vault key with `vault_cipher`.
-pub fn decrypt_file_with_key_and_cipher<F>(
+pub fn decrypt_file_with_key_and_cipher<'a, F>(
     input: impl AsRef<Path>,
     output: impl AsRef<Path>,
     vault_cipher: VaultCipher,
@@ -172,7 +186,7 @@ pub fn decrypt_file_with_key_and_cipher<F>(
     lookup: F,
 ) -> Result<(), EnvelopeError>
 where
-    F: FnOnce(&KeyId) -> Option<KeyRecord>,
+    F: FnOnce(&KeyId) -> Option<&'a KeyRecord>,
 {
     let envelope_bytes = fs::read(input.as_ref())?;
     let plaintext =
@@ -213,6 +227,33 @@ pub fn encrypt_file_with_key_and_cipher_controlled(
     control: &OperationControl,
     progress: &mut dyn FnMut(OperationProgress),
 ) -> Result<PathBuf, OperationError<EnvelopeError>> {
+    let output = encrypted_path_for(input.as_ref());
+    encrypt_file_with_key_and_cipher_controlled_to(
+        input,
+        &output,
+        vault_cipher,
+        kek,
+        key_record,
+        metadata,
+        control,
+        progress,
+    )?;
+    Ok(output)
+}
+
+/// Explicit-output controlled variant; see
+/// [`encrypt_file_with_key_and_cipher_to`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encrypt_file_with_key_and_cipher_controlled_to(
+    input: impl AsRef<Path>,
+    output: &Path,
+    vault_cipher: VaultCipher,
+    kek: &[u8],
+    key_record: &KeyRecord,
+    metadata: Vec<u8>,
+    control: &OperationControl,
+    progress: &mut dyn FnMut(OperationProgress),
+) -> Result<(), OperationError<EnvelopeError>> {
     control
         .check_cancelled()
         .map_err(OperationError::Cancelled)?;
@@ -251,24 +292,23 @@ pub fn encrypt_file_with_key_and_cipher_controlled(
     control
         .check_cancelled()
         .map_err(OperationError::Cancelled)?;
-    let output = encrypted_path_for(input);
     progress(OperationProgress::measured(
         OperationPhase::WritingOutput,
         0,
         envelope_bytes.len() as u64,
     ));
-    write_new_atomic_controlled(&output, &envelope_bytes, control)?;
+    write_new_atomic_controlled(output, &envelope_bytes, control)?;
     progress(OperationProgress::measured(
         OperationPhase::WritingOutput,
         envelope_bytes.len() as u64,
         envelope_bytes.len() as u64,
     ));
-    Ok(output)
+    Ok(())
 }
 
 /// Controlled variant of [`decrypt_file_with_key`]. Decrypted plaintext is
 /// held in zeroizing memory and is not published if cancellation is observed.
-pub fn decrypt_file_with_key_controlled<F>(
+pub fn decrypt_file_with_key_controlled<'a, F>(
     input: impl AsRef<Path>,
     output: impl AsRef<Path>,
     kek: &[u8],
@@ -277,7 +317,7 @@ pub fn decrypt_file_with_key_controlled<F>(
     progress: &mut dyn FnMut(OperationProgress),
 ) -> Result<(), OperationError<EnvelopeError>>
 where
-    F: FnOnce(&KeyId) -> Option<KeyRecord>,
+    F: FnOnce(&KeyId) -> Option<&'a KeyRecord>,
 {
     decrypt_file_with_key_and_cipher_controlled(
         input,
@@ -291,7 +331,7 @@ where
 }
 
 /// Controlled decrypt unwrapping the vault key with `vault_cipher`.
-pub fn decrypt_file_with_key_and_cipher_controlled<F>(
+pub fn decrypt_file_with_key_and_cipher_controlled<'a, F>(
     input: impl AsRef<Path>,
     output: impl AsRef<Path>,
     vault_cipher: VaultCipher,
@@ -301,7 +341,7 @@ pub fn decrypt_file_with_key_and_cipher_controlled<F>(
     progress: &mut dyn FnMut(OperationProgress),
 ) -> Result<(), OperationError<EnvelopeError>>
 where
-    F: FnOnce(&KeyId) -> Option<KeyRecord>,
+    F: FnOnce(&KeyId) -> Option<&'a KeyRecord>,
 {
     control
         .check_cancelled()
@@ -798,10 +838,9 @@ mod tests {
             encrypt_file_with_key(&input, &kek, &record, b"message.txt".to_vec()).unwrap();
         assert!(encrypted_path.exists());
 
-        let lookup_record = record.clone();
-        let lookup = move |asked: &KeyId| {
-            if asked == lookup_record.key_id() {
-                Some(lookup_record.clone())
+        let lookup = |asked: &KeyId| {
+            if asked == record.key_id() {
+                Some(&record)
             } else {
                 None
             }

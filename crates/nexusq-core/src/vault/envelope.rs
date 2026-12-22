@@ -366,26 +366,26 @@ pub fn build_envelope_with_vault_cipher(
 /// the lookup returns `None`, [`EnvelopeError::KeyNotUsable`] if the
 /// key is in a state that cannot decrypt, or another error if
 /// unwrapping or decryption fails.
-pub fn open_envelope<F>(
+pub fn open_envelope<'a, F>(
     kek: &[u8],
     envelope_bytes: &[u8],
     key_lookup: F,
 ) -> Result<Zeroizing<Vec<u8>>, EnvelopeError>
 where
-    F: FnOnce(&KeyId) -> Option<KeyRecord>,
+    F: FnOnce(&KeyId) -> Option<&'a KeyRecord>,
 {
     open_envelope_with_vault_cipher(VaultCipher::Aes256Gcm, kek, envelope_bytes, key_lookup)
 }
 
 /// Opens an envelope unwrapping the vault key with `vault_cipher`.
-pub fn open_envelope_with_vault_cipher<F>(
+pub fn open_envelope_with_vault_cipher<'a, F>(
     vault_cipher: VaultCipher,
     kek: &[u8],
     envelope_bytes: &[u8],
     key_lookup: F,
 ) -> Result<Zeroizing<Vec<u8>>, EnvelopeError>
 where
-    F: FnOnce(&KeyId) -> Option<KeyRecord>,
+    F: FnOnce(&KeyId) -> Option<&'a KeyRecord>,
 {
     let envelope: Envelope = serde_helpers::from_slice(envelope_bytes)?;
 
@@ -408,7 +408,7 @@ where
     let key_record =
         key_lookup(key_id).ok_or_else(|| EnvelopeError::KeyNotFound(key_id.clone()))?;
 
-    check_can_decrypt(&key_record)?;
+    check_can_decrypt(key_record)?;
 
     // Unwrap the per-key secret under the vault KEK, then use that key
     // to unwrap the envelope DEK. Destroying/revoking the key therefore
@@ -722,10 +722,13 @@ mod tests {
         )
     }
 
-    fn lookup_ok(record: KeyRecord) -> impl FnOnce(&KeyId) -> Option<KeyRecord> {
-        let id = record.key_id().clone();
+    fn lookup_ok<'a>(record: &'a KeyRecord) -> impl FnOnce(&KeyId) -> Option<&'a KeyRecord> {
         move |asked: &KeyId| {
-            if asked == &id { Some(record) } else { None }
+            if asked == record.key_id() {
+                Some(record)
+            } else {
+                None
+            }
         }
     }
 
@@ -734,7 +737,7 @@ mod tests {
         let record = make_active_record(Algorithm::Aes256Gcm);
         let plaintext = b"the quick brown fox jumps over the lazy dog";
         let env_bytes = build_envelope(&KEK, &record, plaintext, b"filename.txt".to_vec()).unwrap();
-        let opened = open_envelope(&KEK, &env_bytes, lookup_ok(record)).unwrap();
+        let opened = open_envelope(&KEK, &env_bytes, lookup_ok(&record)).unwrap();
         assert_eq!(opened.as_slice(), plaintext);
     }
 
@@ -743,7 +746,7 @@ mod tests {
         let record = make_active_record(Algorithm::ChaCha20Poly1305);
         let plaintext = b"some other payload, longer to force multiple blocks";
         let env_bytes = build_envelope(&KEK, &record, plaintext, Vec::new()).unwrap();
-        let opened = open_envelope(&KEK, &env_bytes, lookup_ok(record)).unwrap();
+        let opened = open_envelope(&KEK, &env_bytes, lookup_ok(&record)).unwrap();
         assert_eq!(opened.as_slice(), plaintext);
     }
 
@@ -767,7 +770,7 @@ mod tests {
         let record = make_active_record(Algorithm::Aes256Gcm);
         let env_bytes = build_envelope(&KEK, &record, b"data", Vec::new()).unwrap();
         let wrong_kek = [0x43u8; 32];
-        let err = open_envelope(&wrong_kek, &env_bytes, lookup_ok(record)).unwrap_err();
+        let err = open_envelope(&wrong_kek, &env_bytes, lookup_ok(&record)).unwrap_err();
         assert!(matches!(err, EnvelopeError::Wrapping(_)));
     }
 
@@ -789,7 +792,7 @@ mod tests {
         env.header.metadata[0] ^= 0x01;
         let tampered = crate::vault::serde_helpers::to_vec(&env).unwrap();
 
-        let err = open_envelope(&KEK, &tampered, lookup_ok(record)).unwrap_err();
+        let err = open_envelope(&KEK, &tampered, lookup_ok(&record)).unwrap_err();
         assert!(matches!(err, EnvelopeError::Aead(_)));
     }
 
@@ -804,7 +807,7 @@ mod tests {
         env.ciphertext = ByteBuf::from(ct);
         let tampered = crate::vault::serde_helpers::to_vec(&env).unwrap();
 
-        let err = open_envelope(&KEK, &tampered, lookup_ok(record)).unwrap_err();
+        let err = open_envelope(&KEK, &tampered, lookup_ok(&record)).unwrap_err();
         assert!(matches!(err, EnvelopeError::Aead(_)));
     }
 
@@ -814,7 +817,7 @@ mod tests {
         let env_bytes = build_envelope(&KEK, &record, b"data", Vec::new()).unwrap();
         record.metadata.status = KeyStatus::Destroyed;
 
-        let err = open_envelope(&KEK, &env_bytes, lookup_ok(record)).unwrap_err();
+        let err = open_envelope(&KEK, &env_bytes, lookup_ok(&record)).unwrap_err();
         assert!(matches!(err, EnvelopeError::KeyNotUsable { .. }));
     }
 
@@ -824,7 +827,7 @@ mod tests {
         let env_bytes = build_envelope(&KEK, &record, b"data", Vec::new()).unwrap();
         record.metadata.status = KeyStatus::Retired;
 
-        let opened = open_envelope(&KEK, &env_bytes, lookup_ok(record)).unwrap();
+        let opened = open_envelope(&KEK, &env_bytes, lookup_ok(&record)).unwrap();
         assert_eq!(opened.as_slice(), b"data");
     }
 
@@ -834,7 +837,7 @@ mod tests {
         let env_bytes = build_envelope(&KEK, &record, b"data", Vec::new()).unwrap();
         record.metadata.status = KeyStatus::Revoked;
 
-        let err = open_envelope(&KEK, &env_bytes, lookup_ok(record)).unwrap_err();
+        let err = open_envelope(&KEK, &env_bytes, lookup_ok(&record)).unwrap_err();
         assert!(matches!(err, EnvelopeError::KeyNotUsable { .. }));
     }
 
@@ -842,7 +845,7 @@ mod tests {
     fn empty_plaintext_roundtrip() {
         let record = make_active_record(Algorithm::Aes256Gcm);
         let env_bytes = build_envelope(&KEK, &record, b"", Vec::new()).unwrap();
-        let opened = open_envelope(&KEK, &env_bytes, lookup_ok(record)).unwrap();
+        let opened = open_envelope(&KEK, &env_bytes, lookup_ok(&record)).unwrap();
         assert!(opened.is_empty());
     }
 
@@ -864,7 +867,7 @@ mod tests {
 
         // Swap in a different record with the same KEK but another id.
         let other = make_active_record(Algorithm::Aes256Gcm);
-        let err = open_envelope(&KEK, &env_bytes, lookup_ok(other)).unwrap_err();
+        let err = open_envelope(&KEK, &env_bytes, lookup_ok(&other)).unwrap_err();
         assert!(matches!(err, EnvelopeError::KeyNotFound(_)));
     }
 

@@ -22,9 +22,7 @@ use zeroize::Zeroize;
 /// encrypted value.
 ///
 /// `Debug` output is redacted and never contains the secret vector `s_hat`.
-/// `Clone` exists only because `DecapsulationKey` is `Clone`; it duplicates secret
-/// material in memory.
-#[derive(Clone)]
+/// Deliberately not `Clone`: cloning would duplicate secret material.
 pub(crate) struct DecryptionKey<P>
 where
     P: PkeParams,

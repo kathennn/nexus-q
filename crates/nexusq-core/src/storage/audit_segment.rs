@@ -118,7 +118,6 @@ impl std::fmt::Display for SegmentId {
 }
 
 /// A segment: a file holding a chain of events.
-#[derive(Clone)]
 pub struct AuditSegment {
     id: SegmentId,
     format_version: u8,
@@ -253,6 +252,23 @@ impl AuditSegment {
             buf.extend_from_slice(&last.hash);
         }
         Ok(authenticate_segment(&self.auth_key, &buf))
+    }
+
+    /// Hash this segment would have without its last event. Used only
+    /// to recognise an authenticated anchor lagging exactly one append.
+    pub(crate) fn hash_without_last_event(&self) -> Option<[u8; HASH_LEN]> {
+        if self.events.is_empty() {
+            return None;
+        }
+        let mut buf = Vec::with_capacity(HASH_LEN + KEY_EPOCH_ID_LEN + HASH_LEN);
+        buf.extend_from_slice(&self.prev_segment);
+        if self.format_version >= FORMAT_VERSION {
+            buf.extend_from_slice(&self.key_epoch_id);
+        }
+        if self.events.len() > 1 {
+            buf.extend_from_slice(&self.events[self.events.len() - 2].hash);
+        }
+        Some(authenticate_segment(&self.auth_key, &buf))
     }
 
     /// Verifies the whole chain:
@@ -454,14 +470,17 @@ impl AuditSegment {
         let path = path.as_ref();
         let bytes = self.to_bytes()?;
         let (tmp, mut file) = create_unique_temp_file(path)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
+        if let Err(error) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
+            drop(file);
+            let _ = fs::remove_file(&tmp);
+            return Err(DbError::Io(error));
+        }
         drop(file);
         if let Err(e) = replace_file(&tmp, path) {
             let _ = fs::remove_file(&tmp);
             return Err(DbError::Io(e));
         }
-        sync_parent_dir(path)?;
+        let _ = sync_parent_dir(path)?;
         Ok(())
     }
 }

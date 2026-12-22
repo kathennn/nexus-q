@@ -19,11 +19,16 @@ use crate::crypto::kdf::{self, KdfError};
 use crate::crypto::random::{OsRandomSource, RandomError, RandomSource};
 
 use super::algorithm::Algorithm;
-use super::body::{AuditKeyEpoch, CURRENT_SCHEMA_VERSION, VaultBody, VaultMetadata};
+use super::body::{
+    AuditKeyEpoch, CURRENT_SCHEMA_VERSION, PendingAuditOperation, PendingAuditOperationKind,
+    VaultBody, VaultMetadata,
+};
 use std::cell::{Cell, RefCell};
 
 use super::envelope::{self, EnvelopeError};
-use super::header::{HeaderError, KdfParams, MAGIC, SALT_LEN, VaultCipher, VaultHeader};
+use super::header::{
+    FLAG_PENDING_AUDIT_OPERATION, HeaderError, KdfParams, MAGIC, SALT_LEN, VaultCipher, VaultHeader,
+};
 use super::key_id::{KeyId, KeyIdError};
 use super::lifecycle::{DestructionConfirmation, LifecycleError, RevokeReason};
 use super::metadata::{KeyMetadata, Origin};
@@ -41,6 +46,9 @@ use crate::identity::{
 };
 use crate::policy::{PolicyContext, PolicyDecision, PolicyOperation, PolicySet};
 use crate::storage::atomic::{replace_file, sync_parent_dir};
+use crate::storage::file_lock::{
+    FileLockGuard, LOCK_DEADLINE, audit_lock_path, lock_exclusive, lock_shared, vault_lock_path,
+};
 use crate::storage::{AuditEventSpec, AuditLog, AuditLogConfig, EventOutcome, EventType};
 
 /// Number of bytes of the length prefix before the CBOR header.
@@ -133,6 +141,32 @@ pub enum VaultError {
     StateDenied {
         /// The state that refused the operation.
         state: VaultState,
+        /// Operation that was refused.
+        operation: &'static str,
+    },
+
+    /// The vault file is quarantined after compromise.
+    #[error("vault is compromised and quarantined")]
+    Compromised,
+
+    /// Another cooperative process changed the vault generation.
+    #[error("vault was modified concurrently")]
+    ConcurrentModification,
+
+    /// An inter-process lock could not be acquired before its deadline.
+    #[error("vault is busy: {operation}")]
+    VaultBusy {
+        /// Operation waiting for the lock.
+        operation: &'static str,
+    },
+
+    /// Session audit epoch is no longer the committed epoch.
+    #[error("audit epoch is stale")]
+    AuditEpochStale {
+        /// Epoch held by this session.
+        session_epoch: [u8; 16],
+        /// Epoch committed in the vault/log.
+        committed_epoch: [u8; 16],
     },
 
     /// A vault state transition was not allowed.
@@ -212,6 +246,149 @@ pub enum VaultError {
 pub struct Vault {
     path: PathBuf,
     header: VaultHeader,
+    fingerprint: [u8; 32],
+    quarantined: bool,
+}
+
+/// Non-secret key view returned by list/find in every state. Full record
+/// detail is available only through [`Session::key_record`] while unlocked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeySummary {
+    /// Key identifier.
+    pub key_id: KeyId,
+    /// Algorithm.
+    pub algorithm: Algorithm,
+    /// Purpose.
+    pub purpose: Purpose,
+    /// Lifecycle status.
+    pub status: KeyStatus,
+    /// Version.
+    pub version: u32,
+    /// Expiry, if any.
+    pub expires_at: Option<Timestamp>,
+    /// Whether hardware-backed.
+    pub hardware_backed: bool,
+    /// Whether a public half exists (bytes are detail-only).
+    pub has_public_key: bool,
+}
+
+impl From<&KeyRecord> for KeySummary {
+    fn from(record: &KeyRecord) -> Self {
+        Self {
+            key_id: record.key_id().clone(),
+            algorithm: record.algorithm(),
+            purpose: record.purpose(),
+            status: record.status(),
+            version: record.metadata.version,
+            expires_at: record.metadata.expires_at,
+            hardware_backed: record.metadata.hardware_backed,
+            has_public_key: record.public_key_bytes().is_some(),
+        }
+    }
+}
+
+/// Non-secret identity view returned by list/find in every state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdentitySummary {
+    /// Identity identifier.
+    pub id: IdentityId,
+    /// Status.
+    pub status: IdentityStatus,
+    /// Version.
+    pub version: u32,
+    /// Signing key reference.
+    pub signing_key: KeyId,
+    /// Credential signing key reference.
+    pub credential_signing_key: Option<KeyId>,
+    /// Encryption key reference.
+    pub encryption_key: Option<KeyId>,
+    /// Key-agreement key reference.
+    pub key_agreement_key: Option<KeyId>,
+}
+
+impl From<&Identity> for IdentitySummary {
+    fn from(identity: &Identity) -> Self {
+        Self {
+            id: identity.id.clone(),
+            status: identity.metadata.status,
+            version: identity.metadata.version,
+            signing_key: identity.signing_key.clone(),
+            credential_signing_key: identity.credential_signing_key.clone(),
+            encryption_key: identity.encryption_key.clone(),
+            key_agreement_key: identity.key_agreement_key.clone(),
+        }
+    }
+}
+
+/// Full key detail, unlocked only. Deliberately carries no wrapped
+/// material (only its length), so it cannot be serialized or copied
+/// to extract secret material the way the internal record could.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyDetail {
+    /// Key metadata (sensitive fields included; unlocked only).
+    pub metadata: KeyMetadata,
+    /// Public half, if any.
+    pub public_key_bytes: Option<Vec<u8>>,
+    /// Length of the wrapped material, never the material itself.
+    pub material_len: usize,
+    /// Wrapped-material kind tag (`symmetric`/`asymmetric`/
+    /// `hardware_handle`), never the material itself.
+    pub material_kind: &'static str,
+}
+
+impl KeyDetail {
+    /// Key identifier.
+    #[must_use]
+    pub fn key_id(&self) -> &KeyId {
+        &self.metadata.key_id
+    }
+    /// Lifecycle status.
+    #[must_use]
+    pub fn status(&self) -> KeyStatus {
+        self.metadata.status
+    }
+    /// Algorithm.
+    #[must_use]
+    pub fn algorithm(&self) -> Algorithm {
+        self.metadata.algorithm
+    }
+    /// Purpose.
+    #[must_use]
+    pub fn purpose(&self) -> Purpose {
+        self.metadata.purpose
+    }
+    /// Metadata reference.
+    #[must_use]
+    pub fn metadata(&self) -> &KeyMetadata {
+        &self.metadata
+    }
+    /// Public half, if any.
+    #[must_use]
+    pub fn public_key_bytes(&self) -> Option<&[u8]> {
+        self.public_key_bytes.as_deref()
+    }
+}
+
+impl From<&KeyRecord> for KeyDetail {
+    fn from(record: &KeyRecord) -> Self {
+        Self {
+            metadata: record.metadata().clone(),
+            public_key_bytes: record.public_key_bytes().map(ToOwned::to_owned),
+            material_len: record.material.len(),
+            material_kind: record.material.kind(),
+        }
+    }
+}
+
+/// Audit event whose append was deferred by lock contention
+/// (`VaultBusy`). Queued in order and flushed before any later event,
+/// before unsealing, and before lock persistence, so a mutation can
+/// never become durable without its event.
+struct PendingEvent {
+    subject: String,
+    event_type: EventType,
+    outcome: EventOutcome,
+    context: Vec<u8>,
 }
 
 /// Result of a vault cipher migration request.
@@ -242,6 +419,11 @@ pub struct Session {
     audit: RefCell<Option<AuditLog>>,
     /// Once an audit write fails, the in-memory mutation must never be persisted.
     audit_failed: Cell<bool>,
+    expected_fingerprint: Cell<[u8; 32]>,
+    expected_audit_head: RefCell<Option<Vec<u8>>>,
+    quarantine_confirmed: Cell<bool>,
+    wiped: Cell<bool>,
+    pending_events: RefCell<Vec<PendingEvent>>,
 }
 
 /// A failed session lock that retains ownership of the still-unlocked session.
@@ -280,6 +462,33 @@ impl SessionLockError {
     }
 }
 
+/// Failed destructive close retaining the session (compromised only).
+#[derive(thiserror::Error)]
+#[error("failed to close vault session: {source}")]
+pub struct SessionCloseError {
+    session: Box<Session>,
+    #[source]
+    source: VaultError,
+}
+impl std::fmt::Debug for SessionCloseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionCloseError")
+            .field("session", &"[REDACTED]")
+            .field("source", &self.source)
+            .finish()
+    }
+}
+impl SessionCloseError {
+    /// Returns retained session and error.
+    pub fn into_parts(self) -> (Session, VaultError) {
+        (*self.session, self.source)
+    }
+    /// Returns the error.
+    pub fn error(&self) -> &VaultError {
+        &self.source
+    }
+}
+
 impl std::fmt::Debug for Session {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Session")
@@ -290,6 +499,127 @@ impl std::fmt::Debug for Session {
             .field("audit", &"[REDACTED]")
             .finish()
     }
+}
+
+const TOMBSTONE_MAGIC: &[u8] = b"NQCOMP1\n";
+
+fn fingerprint(bytes: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes).into()
+}
+
+fn is_tombstone(bytes: &[u8]) -> bool {
+    bytes.starts_with(TOMBSTONE_MAGIC)
+}
+
+fn acquire_vault_lock(path: &Path, operation: &'static str) -> Result<FileLockGuard, VaultError> {
+    lock_exclusive(&vault_lock_path(path), LOCK_DEADLINE)?
+        .ok_or(VaultError::VaultBusy { operation })
+}
+fn acquire_vault_shared(path: &Path, operation: &'static str) -> Result<FileLockGuard, VaultError> {
+    lock_shared(&vault_lock_path(path), LOCK_DEADLINE)?.ok_or(VaultError::VaultBusy { operation })
+}
+fn acquire_audit_lock(dir: &Path, operation: &'static str) -> Result<FileLockGuard, VaultError> {
+    lock_exclusive(&audit_lock_path(dir), LOCK_DEADLINE)?.ok_or(VaultError::VaultBusy { operation })
+}
+
+/// Writes bytes to a synced temp file beside `path`, returning its path.
+fn write_temp_synced(path: &Path, bytes: &[u8]) -> Result<PathBuf, VaultError> {
+    let (tmp, mut file) = create_unique_temp_file(path)?;
+    if let Err(error) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(&tmp);
+        return Err(VaultError::Io(error));
+    }
+    drop(file);
+    Ok(tmp)
+}
+
+/// Publication failure. `committed` is the new file fingerprint when
+/// the rename already happened but directory sync failed: the new
+/// generation is visible yet its durability is unconfirmed, which
+/// callers must distinguish from "not committed".
+struct PublishError {
+    committed: Option<[u8; 32]>,
+    source: VaultError,
+}
+
+impl From<VaultError> for PublishError {
+    fn from(source: VaultError) -> Self {
+        Self {
+            committed: None,
+            source,
+        }
+    }
+}
+
+/// Publishes a synced temp file over `path` and syncs the parent.
+/// Caller must hold the vault lock and have revalidated generation.
+fn publish_temp(tmp: &Path, path: &Path) -> Result<[u8; 32], PublishError> {
+    let bytes = fs::read(tmp).map_err(VaultError::Io)?;
+    let print = fingerprint(&bytes);
+    if let Err(error) = replace_file(tmp, path) {
+        let _ = fs::remove_file(tmp);
+        return Err(VaultError::Io(error).into());
+    }
+    let _ = restrict_file_permissions(path);
+    if let Err(error) = sync_parent_dir(path) {
+        return Err(PublishError {
+            committed: Some(print),
+            source: VaultError::Io(error),
+        });
+    }
+    Ok(print)
+}
+
+fn quarantine_locked(path: &Path) -> Result<[u8; 32], VaultError> {
+    // Idempotent: an existing tombstone is already the durable state.
+    if let Ok(bytes) = fs::read(path)
+        && is_tombstone(&bytes)
+    {
+        // Confirm directory durability again before reporting Ok.
+        let _ = sync_parent_dir(path).map_err(VaultError::Io)?;
+        return Ok(fingerprint(&bytes));
+    }
+    let mut bytes = TOMBSTONE_MAGIC.to_vec();
+    bytes.extend_from_slice(b"compromised\n");
+    if let Ok(now) = Timestamp::now() {
+        bytes.extend_from_slice(now.as_secs().to_string().as_bytes());
+        bytes.push(b'\n');
+    }
+    let tmp = write_temp_synced(path, &bytes)?;
+    // A sync failure after the tombstone rename is reported as an
+    // error; retrying quarantine is idempotent and re-syncs.
+    publish_temp(&tmp, path).map_err(|error| error.source)
+}
+
+/// Staging path beside `destination` for produce→audit→publish
+/// file operations: the destination only appears after the audit
+/// event is durable.
+fn staged_temp_path(destination: &Path) -> Result<PathBuf, VaultError> {
+    unique_temp_path(destination)
+}
+
+fn ensure_destination_absent(destination: &Path) -> Result<(), VaultError> {
+    if destination.exists() {
+        return Err(VaultError::Envelope(EnvelopeError::Io(
+            std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "output file already exists",
+            ),
+        )));
+    }
+    Ok(())
+}
+
+/// Publishes a staged file create-only (hard link) and removes the
+/// staging name.
+fn publish_staged(staged: &Path, destination: &Path) -> Result<(), VaultError> {
+    fs::hard_link(staged, destination)
+        .map_err(|error| VaultError::Envelope(EnvelopeError::Io(error)))?;
+    let _ = fs::remove_file(staged);
+    let _ = sync_parent_dir(destination).map_err(VaultError::Io)?;
+    Ok(())
 }
 
 impl Vault {
@@ -307,91 +637,88 @@ impl Vault {
         label: Option<String>,
     ) -> Result<Self, VaultError> {
         let path = path.as_ref().to_path_buf();
-
-        // Reserve the destination atomically. A plain exists()+rename()
-        // check is vulnerable to two creators racing on the same path.
-        let reservation = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)?;
-        drop(reservation);
-
-        // If initialization fails before the atomic vault-file rename, remove
-        // the empty reservation so callers can retry creation at this path.
-        let result = (|| {
-            let rng = OsRandomSource::new();
-
-            // Generate a fresh salt and vault id.
-            let mut salt = [0u8; SALT_LEN];
-            rng.fill_bytes(&mut salt)?;
-
-            let vault_id = generate_vault_id(&rng)?;
-
-            // Derive the KEK and build the header.
-            let params = KdfParams::v1_default();
-            let kek = derive_kek(password, &salt, &params)?;
-            let header = VaultHeader::new(params, salt.to_vec(), kek.as_ref())?;
-
-            // Build the initial (empty) body.
-            let now = Timestamp::now()?;
-            let metadata = VaultMetadata {
-                vault_id,
-                created_at: now,
-                created_by: DEFAULT_LABEL.to_string(),
-                label,
-                schema_version: CURRENT_SCHEMA_VERSION,
-            };
-            let body = VaultBody::new(metadata);
-
-            let vault = Self {
-                path: path.clone(),
-                header,
-            };
-            vault.write_body(&body, &kek)?;
-            Ok(vault)
-        })();
-
-        if result.is_err() && fs::metadata(&path).is_ok_and(|metadata| metadata.len() == 0) {
-            let _ = fs::remove_file(&path);
+        // KDF and body construction happen before taking the lock so
+        // the exclusive section stays short.
+        let rng = OsRandomSource::new();
+        let mut salt = [0u8; SALT_LEN];
+        rng.fill_bytes(&mut salt)?;
+        let vault_id = generate_vault_id(&rng)?;
+        let params = KdfParams::v1_default();
+        let kek = derive_kek(password, &salt, &params)?;
+        let header = VaultHeader::new(params, salt.to_vec(), kek.as_ref())?;
+        let body = VaultBody::new(VaultMetadata {
+            vault_id,
+            created_at: Timestamp::now()?,
+            created_by: DEFAULT_LABEL.to_string(),
+            label,
+            schema_version: CURRENT_SCHEMA_VERSION,
+        });
+        let _guard = acquire_vault_lock(&path, "create")?;
+        if path.exists() {
+            let bytes = fs::read(&path).unwrap_or_default();
+            if is_tombstone(&bytes) {
+                return Err(VaultError::Compromised);
+            }
+            return Err(VaultError::Io(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "vault file already exists",
+            )));
         }
-        result
+        let mut vault = Self {
+            path,
+            header,
+            fingerprint: [0u8; 32],
+            quarantined: false,
+        };
+        vault.fingerprint = vault
+            .write_body_locked(&body, &kek, &vault.header.clone())
+            .map_err(|error| error.source)?;
+        Ok(vault)
     }
 
-    /// Opens an existing vault file and parses its header.
-    ///
-    /// The vault is returned locked: no password is required to open
-    /// the file, only to unlock it.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the file cannot be read or the header is
-    /// malformed.
+    /// Opens an existing vault. A quarantine tombstone is rejected
+    /// before any password/KDF work.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, VaultError> {
         let path = path.as_ref().to_path_buf();
+        let _guard = acquire_vault_shared(&path, "open")?;
         let bytes = fs::read(&path)?;
+        if is_tombstone(&bytes) {
+            return Err(VaultError::Compromised);
+        }
         let (header, _rest) = parse_file(&bytes)?;
-        Ok(Self { path, header })
+        Ok(Self {
+            fingerprint: fingerprint(&bytes),
+            path,
+            header,
+            quarantined: false,
+        })
     }
 
-    /// Unlocks the vault with `password`, deriving the KEK and
-    /// decrypting the body.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`VaultError::WrongPassword`] if the derived verifier
-    /// does not match, or another error if the body cannot be decrypted.
+    /// Unlocks the vault, completing audit recovery under vault→audit
+    /// locks before delivering the session.
     pub fn unlock(&self, password: &[u8]) -> Result<Session, VaultError> {
-        let kek = derive_kek(password, &self.header.salt, &self.header.kdf)?;
-
-        // Check the verifier before touching the body.
-        self.header
+        if self.quarantined {
+            return Err(VaultError::Compromised);
+        }
+        let snapshot = {
+            let _guard = acquire_vault_shared(&self.path, "unlock")?;
+            fs::read(&self.path)?
+        };
+        if is_tombstone(&snapshot) {
+            return Err(VaultError::Compromised);
+        }
+        let (header, _rest) = parse_file(&snapshot)?;
+        let snapshot_fingerprint = fingerprint(&snapshot);
+        let kek = derive_kek(password, &header.salt, &header.kdf)?;
+        header
             .verify_kek(kek.as_ref())
             .map_err(|_| VaultError::WrongPassword)?;
-
-        let mut body = self.read_body(&kek)?;
-
-        // Backfill signing-key history for identities created before
-        // credential key-id binding was introduced.
+        let mut body = Self::decrypt_body(&snapshot, &kek)?;
+        if (header.flags & FLAG_PENDING_AUDIT_OPERATION != 0)
+            != body.pending_audit_operation.is_some()
+        {
+            return Err(VaultError::Corrupt("pending audit flag/body mismatch"));
+        }
         for identity in &mut body.identities {
             if identity.signing_key_history.is_empty() {
                 identity
@@ -402,43 +729,70 @@ impl Vault {
                 if let Some(key_id) = &identity.credential_signing_key {
                     identity.credential_signing_key_history.push(key_id.clone());
                 } else {
-                    // Existing identities predate the PQ credential key.
-                    // Keep their Ed25519 signing key as the legacy history entry.
                     identity
                         .credential_signing_key_history
                         .push(identity.signing_key.clone());
                 }
             }
         }
-
-        // If the vault is configured with an audit log, open it now.
-        // A failure to open is a failure to unlock: the vault promises
-        // to record its operations, and pretending otherwise would be
-        // worse than refusing to run.
-        let audit = match &body.audit_dir {
-            Some(dir) => {
-                let resolved = resolve_audit_path(&self.path, Path::new(dir));
-                let log = open_audit_log(&resolved, &body, kek.as_ref())?;
-                log.verify_all()?;
-                if let Some(anchor) = body.audit_anchor.as_deref()
-                    && !log.contains_event_hash(anchor)
-                {
-                    return Err(crate::storage::DbError::AuditAnchorMismatch.into());
-                }
-                RefCell::new(Some(log))
-            }
-            None => RefCell::new(None),
-        };
-
-        let session = Session {
-            vault: self.clone(),
+        let mut vault = self.clone();
+        vault.header = header;
+        vault.fingerprint = snapshot_fingerprint;
+        let mut session = Session {
+            vault,
             kek,
             body,
             state: VaultState::Unlocked,
-            audit,
+            audit: RefCell::new(None),
             audit_failed: Cell::new(false),
+            expected_fingerprint: Cell::new(snapshot_fingerprint),
+            expected_audit_head: RefCell::new(None),
+            quarantine_confirmed: Cell::new(false),
+            wiped: Cell::new(false),
+            pending_events: RefCell::new(Vec::new()),
         };
-        session.log_event("vault", EventType::VaultUnlocked)?;
+        // Revalidate generation and complete recovery in one section.
+        let vault_guard = acquire_vault_lock(&session.vault.path, "unlock")?;
+        let current = fs::read(&session.vault.path)?;
+        if is_tombstone(&current) {
+            session.wipe_secrets();
+            return Err(VaultError::Compromised);
+        }
+        if fingerprint(&current) != snapshot_fingerprint {
+            session.wipe_secrets();
+            return Err(VaultError::ConcurrentModification);
+        }
+        if let Some(dir) = session.body.audit_dir.clone() {
+            let resolved = resolve_audit_path(&session.vault.path, Path::new(&dir));
+            let audit_guard = acquire_audit_lock(&resolved, "unlock")?;
+            let log = open_audit_log(&resolved, &session.body, session.kek.as_ref())?;
+            log.verify_all()?;
+            if let Some(anchor) = session.body.audit_anchor.as_deref()
+                && !log.contains_event_hash(anchor)
+            {
+                session.wipe_secrets();
+                return Err(crate::storage::DbError::AuditAnchorMismatch.into());
+            }
+            *session.expected_audit_head.borrow_mut() =
+                log.head_event_hash().map(ToOwned::to_owned);
+            *session.audit.borrow_mut() = Some(log);
+            session.recover_pending_audit_locked(&vault_guard, &audit_guard)?;
+            session.append_locked(
+                &vault_guard,
+                Some(&audit_guard),
+                "vault",
+                EventType::VaultUnlocked,
+                EventOutcome::Success,
+                b"commit=session".to_vec(),
+            )?;
+            drop(audit_guard);
+        } else if session.body.pending_audit_operation.is_some() {
+            session.wipe_secrets();
+            return Err(VaultError::Corrupt(
+                "pending audit operation without audit log",
+            ));
+        }
+        drop(vault_guard);
         Ok(session)
     }
 
@@ -478,15 +832,15 @@ impl Vault {
     // Internal
     // =========================================================================
 
-    fn read_body(&self, kek: &[u8; kdf::DERIVED_KEY_LEN]) -> Result<VaultBody, VaultError> {
-        let bytes = fs::read(&self.path)?;
-        let (header, rest) = parse_file(&bytes)?;
-
+    fn decrypt_body(
+        bytes: &[u8],
+        kek: &[u8; kdf::DERIVED_KEY_LEN],
+    ) -> Result<VaultBody, VaultError> {
+        let (header, rest) = parse_file(bytes)?;
         if rest.len() < BODY_NONCE_LEN + BODY_TAG_LEN {
             return Err(VaultError::Corrupt("body is truncated"));
         }
         let (nonce, ciphertext) = rest.split_at(BODY_NONCE_LEN);
-
         let header_bytes = serde_helpers::to_vec(&header)?;
         let plaintext = Zeroizing::new(
             aead::decrypt(
@@ -498,32 +852,25 @@ impl Vault {
             )
             .map_err(|_| VaultError::WrongPassword)?,
         );
-
-        let body: VaultBody = serde_helpers::from_slice(plaintext.as_ref())?;
-        Ok(body)
+        Ok(serde_helpers::from_slice(plaintext.as_ref())?)
     }
 
-    fn write_body(
-        &self,
-        body: &VaultBody,
-        kek: &[u8; kdf::DERIVED_KEY_LEN],
-    ) -> Result<(), VaultError> {
-        self.write_body_with_header(body, kek, &self.header)
-    }
-
-    fn write_body_with_header(
-        &self,
+    fn encrypt_body_bytes(
         body: &VaultBody,
         kek: &[u8; kdf::DERIVED_KEY_LEN],
         header: &VaultHeader,
-    ) -> Result<(), VaultError> {
+    ) -> Result<Vec<u8>, VaultError> {
+        let mut header = header.clone();
+        if body.pending_audit_operation.is_some() {
+            header.flags |= FLAG_PENDING_AUDIT_OPERATION;
+        } else {
+            header.flags &= !FLAG_PENDING_AUDIT_OPERATION;
+        }
         let rng = OsRandomSource::new();
         let mut nonce = [0u8; BODY_NONCE_LEN];
         rng.fill_bytes(&mut nonce)?;
-
         let body_bytes = serde_helpers::to_vec_zeroizing(body, 8192)?;
-        let header_bytes = serde_helpers::to_vec(header)?;
-
+        let header_bytes = serde_helpers::to_vec(&header)?;
         let ciphertext = aead::encrypt(
             header.cipher().to_aead(),
             kek,
@@ -531,37 +878,95 @@ impl Vault {
             &header_bytes,
             &body_bytes,
         )?;
+        let header_len = u32::try_from(header_bytes.len())
+            .map_err(|_| VaultError::Corrupt("header too large"))?;
+        let mut out = Vec::with_capacity(
+            MAGIC.len() + HEADER_LEN_PREFIX + header_bytes.len() + nonce.len() + ciphertext.len(),
+        );
+        out.extend_from_slice(&MAGIC);
+        out.extend_from_slice(&header_len.to_be_bytes());
+        out.extend_from_slice(&header_bytes);
+        out.extend_from_slice(&nonce);
+        out.extend_from_slice(&ciphertext);
+        Ok(out)
+    }
 
-        write_vault_file(&self.path, &header_bytes, &nonce, &ciphertext)?;
-        Ok(())
+    /// Caller holds vault lock and has revalidated expected generation
+    /// (or is creating a new file under that lock).
+    fn write_body_locked(
+        &self,
+        body: &VaultBody,
+        kek: &[u8; kdf::DERIVED_KEY_LEN],
+        header: &VaultHeader,
+    ) -> Result<[u8; 32], PublishError> {
+        let bytes = Self::encrypt_body_bytes(body, kek, header)?;
+        let tmp = write_temp_synced(&self.path, &bytes)?;
+        publish_temp(&tmp, &self.path)
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        // Body/audit material first, KEK last. Best-effort only.
+        self.wipe_secrets();
     }
 }
 
 impl Session {
-    /// Returns a reference to the vault this session belongs to.
-    #[must_use]
-    pub fn vault(&self) -> &Vault {
-        &self.vault
+    /// Returns the vault handle, denied once compromised so a
+    /// compromised session cannot be used to reopen the vault.
+    pub fn vault(&self) -> Result<&Vault, VaultError> {
+        self.require_not_compromised("vault")?;
+        Ok(&self.vault)
     }
 
-    /// Returns a reference to the decrypted body.
-    #[must_use]
-    pub fn body(&self) -> &VaultBody {
-        &self.body
+    fn denied(&self, operation: &'static str) -> VaultError {
+        VaultError::StateDenied {
+            state: self.state,
+            operation,
+        }
+    }
+    fn require_not_compromised(&self, operation: &'static str) -> Result<(), VaultError> {
+        if self.state == VaultState::Compromised {
+            Err(self.denied(operation))
+        } else {
+            Ok(())
+        }
+    }
+    fn require_unlocked(&self, operation: &'static str) -> Result<(), VaultError> {
+        if self.state == VaultState::Unlocked {
+            Ok(())
+        } else {
+            Err(self.denied(operation))
+        }
     }
 
-    /// Returns a mutable reference to the decrypted body.
-    ///
-    /// Mutations are only persisted when the session is passed back to
-    /// [`Vault::lock`].
+    /// Vault metadata, unlocked only (label/creator are sensitive).
+    pub fn metadata(&self) -> Result<&VaultMetadata, VaultError> {
+        self.require_unlocked("metadata")?;
+        Ok(&self.body.metadata)
+    }
+
+    /// Audit epoch identifiers only, never key material.
+    pub fn audit_epoch_info(&self) -> Result<(Option<[u8; 16]>, usize), VaultError> {
+        self.require_not_compromised("audit_epoch_info")?;
+        Ok((
+            self.body.audit_current_epoch,
+            self.body.audit_key_epochs.len(),
+        ))
+    }
+
     pub(crate) fn body_mut(&mut self) -> Result<&mut VaultBody, VaultError> {
         self.require_writes_allowed()?;
         Ok(&mut self.body)
     }
 
-    /// Effective cipher protecting this vault.
-    #[must_use]
-    pub fn cipher(&self) -> VaultCipher {
+    /// Effective cipher, denied once compromised.
+    pub fn cipher(&self) -> Result<VaultCipher, VaultError> {
+        self.require_not_compromised("cipher")?;
+        Ok(self.vault.cipher())
+    }
+    fn cipher_unchecked(&self) -> VaultCipher {
         self.vault.cipher()
     }
 
@@ -570,15 +975,48 @@ impl Session {
         to_kek: &[u8],
         to_cipher: VaultCipher,
     ) -> Result<VaultBody, VaultError> {
-        let mut body = self.body.clone();
+        self.require_backup_export()?;
+        let mut body = self.body.deep_copy_for_replacement();
         Self::rewrap_body_keys(
             &mut body,
             self.kek.as_ref(),
-            self.cipher(),
+            self.cipher_unchecked(),
             to_kek,
             to_cipher,
         )?;
         Ok(body)
+    }
+
+    pub(crate) fn log_backup_exported(&self) -> Result<(), VaultError> {
+        self.log_event("backup", EventType::BackupExported)
+    }
+    pub(crate) fn require_backup_export(&self) -> Result<(), VaultError> {
+        if !self.pending_events.borrow().is_empty() {
+            return Err(VaultError::VaultBusy {
+                operation: "backup_export",
+            });
+        }
+        if self.body.pending_audit_operation.is_some() {
+            return Err(VaultError::Corrupt(
+                "pending audit operation must complete first",
+            ));
+        }
+        if self.audit_failed.get() {
+            return Err(VaultError::AuditWriteFailed);
+        }
+        self.require_unlocked("backup_export")
+    }
+
+    pub(crate) fn wipe_secrets(&mut self) {
+        if self.wiped.replace(true) {
+            return;
+        }
+        self.body.wipe();
+        if let Some(log) = self.audit.get_mut().as_mut() {
+            log.wipe_keys();
+        }
+        *self.audit.get_mut() = None;
+        self.kek.zeroize();
     }
 
     pub(crate) fn rewrap_body_from(
@@ -592,7 +1030,7 @@ impl Session {
             from_kek,
             from_cipher,
             self.kek.as_ref(),
-            self.cipher(),
+            self.cipher_unchecked(),
         )
     }
 
@@ -662,7 +1100,12 @@ impl Session {
         let (material, public_key_bytes) = generate_material(algorithm, &rng)?;
 
         // Wrap the material under the KEK, bound to the key id.
-        let wrapped = wrap_with_cipher(self.cipher(), &material, self.kek.as_ref(), &key_id)?;
+        let wrapped = wrap_with_cipher(
+            self.cipher_unchecked(),
+            &material,
+            self.kek.as_ref(),
+            &key_id,
+        )?;
 
         // Pick the WrappedKeyMaterial variant based on the algorithm's
         // category. Symmetric algorithms use Symmetric; the rest use
@@ -702,33 +1145,43 @@ impl Session {
         Ok(key_id)
     }
 
-    /// Returns an iterator over all key records in the vault.
-    pub fn list_keys(&self) -> impl Iterator<Item = &KeyRecord> {
-        self.body.keys.iter()
+    /// Non-secret key summaries (Unlocked/Sealed).
+    pub fn list_keys(&self) -> Result<Vec<KeySummary>, VaultError> {
+        self.require_not_compromised("list_keys")?;
+        Ok(self.body.keys.iter().map(KeySummary::from).collect())
+    }
+    /// Non-secret key summary; `Ok(None)` means absent.
+    pub fn find_key(&self, key_id: &KeyId) -> Result<Option<KeySummary>, VaultError> {
+        self.require_not_compromised("find_key")?;
+        Ok(self.body.find_key(key_id).map(KeySummary::from))
+    }
+    /// Full key detail, unlocked only. Carries metadata and the
+    /// public half, never wrapped material.
+    pub fn key_record(&self, key_id: &KeyId) -> Result<Option<KeyDetail>, VaultError> {
+        self.require_unlocked("key_record")?;
+        Ok(self.body.find_key(key_id).map(KeyDetail::from))
+    }
+    /// Full key details, unlocked only.
+    pub fn key_records(&self) -> Result<Vec<KeyDetail>, VaultError> {
+        self.require_unlocked("key_records")?;
+        Ok(self.body.keys.iter().map(KeyDetail::from).collect())
     }
 
-    /// Returns the key record for `key_id`, if present.
-    #[must_use]
-    pub fn find_key(&self, key_id: &KeyId) -> Option<&KeyRecord> {
-        self.body.find_key(key_id)
-    }
-
-    /// Returns a mutable reference to the key record for `key_id`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`VaultError::StateDenied`] if the session is sealed or
-    /// compromised. Read the immutable [`Session::find_key`] for
-    /// read-only access.
-    pub fn find_key_mut(&mut self, key_id: &KeyId) -> Result<Option<&mut KeyRecord>, VaultError> {
+    /// Mutable key record, test-only: handing this out would let a
+    /// caller replace material without an audit event.
+    #[cfg(test)]
+    pub(crate) fn find_key_mut(
+        &mut self,
+        key_id: &KeyId,
+    ) -> Result<Option<&mut KeyRecord>, VaultError> {
         self.require_writes_allowed()?;
         Ok(self.body.find_key_mut(key_id))
     }
 
     /// Returns the number of keys in the vault.
-    #[must_use]
-    pub fn key_count(&self) -> usize {
-        self.body.key_count()
+    pub fn key_count(&self) -> Result<usize, VaultError> {
+        self.require_not_compromised("key_count")?;
+        Ok(self.body.key_count())
     }
 
     /// Returns the current state of the session.
@@ -737,59 +1190,100 @@ impl Session {
         self.state
     }
 
-    /// Returns a snapshot of the current audit segment, when auditing is enabled.
-    #[must_use]
-    pub fn audit_events(&self) -> Option<Vec<crate::storage::AuditEvent>> {
-        self.audit
-            .borrow()
-            .as_ref()
-            .map(|log| log.current_events().to_vec())
-    }
-
-    /// Verifies the complete on-disk audit chain, when auditing is enabled.
-    ///
-    /// # Errors
-    ///
-    /// Returns the underlying audit database error if verification fails.
-    pub fn verify_audit(&self) -> Result<(), VaultError> {
-        match self.audit.borrow().as_ref() {
-            Some(log) => log.verify_all().map_err(VaultError::Audit),
-            None => Ok(()),
+    /// Audit events, unlocked only. Re-read under vault→audit locks
+    /// so events appended by a concurrent session are included
+    /// instead of serving a stale in-memory segment.
+    pub fn audit_events(&self) -> Result<Option<Vec<crate::storage::AuditEvent>>, VaultError> {
+        self.require_unlocked("audit_events")?;
+        match self.open_audit_fresh("audit_events")? {
+            Some(log) => Ok(Some(log.current_events().to_vec())),
+            None => Ok(None),
         }
     }
 
-    /// Seals the session: reads remain allowed, writes are refused.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`VaultError::StateTransition`] if the transition is not
-    /// allowed (for example, from a compromised session).
-    pub fn seal(&mut self) -> Result<(), VaultError> {
-        self.state = self.state.transition_to(VaultState::Sealed)?;
-        self.log_event("vault", EventType::VaultSealed)?;
+    /// Verifies audit chain (Unlocked/Sealed), re-read under
+    /// vault→audit locks so a concurrent session's valid appends do
+    /// not look like an anchor mismatch against a stale tail.
+    pub fn verify_audit(&self) -> Result<(), VaultError> {
+        self.require_not_compromised("verify_audit")?;
+        if let Some(log) = self.open_audit_fresh("verify_audit")? {
+            log.verify_all().map_err(VaultError::Audit)?;
+            if let Some(anchor) = self.body.audit_anchor.as_deref()
+                && !log.contains_event_hash(anchor)
+            {
+                return Err(crate::storage::DbError::AuditAnchorMismatch.into());
+            }
+        }
         Ok(())
     }
 
-    /// Unseals the session, returning it to the unlocked state.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`VaultError::StateTransition`] if the transition is not
-    /// allowed (for example, from a compromised session).
+    /// Opens the configured audit log fresh under vault→audit locks.
+    /// Opening can complete bounded recovery writes, so it must hold
+    /// both locks; generation is revalidated first.
+    fn open_audit_fresh(&self, operation: &'static str) -> Result<Option<AuditLog>, VaultError> {
+        let Some(dir) = self.body.audit_dir.clone() else {
+            return Ok(None);
+        };
+        let resolved = resolve_audit_path(&self.vault.path, Path::new(&dir));
+        let _vault_guard = acquire_vault_lock(&self.vault.path, operation)?;
+        let _audit_guard = acquire_audit_lock(&resolved, operation)?;
+        self.validate_generation_locked()?;
+        Ok(Some(open_audit_log(
+            &resolved,
+            &self.body,
+            self.kek.as_ref(),
+        )?))
+    }
+
+    /// Revalidates tombstone/generation. Caller holds the vault lock.
+    fn validate_generation_locked(&self) -> Result<(), VaultError> {
+        let bytes = fs::read(&self.vault.path)?;
+        if is_tombstone(&bytes) {
+            return Err(VaultError::Compromised);
+        }
+        if fingerprint(&bytes) != self.expected_fingerprint.get() {
+            return Err(VaultError::ConcurrentModification);
+        }
+        Ok(())
+    }
+
+    /// Seals session. With audit_failed this restrictive transition is
+    /// allowed without fabricating an audit event.
+    pub fn seal(&mut self) -> Result<(), VaultError> {
+        let next = self.state.transition_to(VaultState::Sealed)?;
+        self.state = next;
+        if self.audit_failed.get() {
+            return Ok(());
+        }
+        self.log_event("vault", EventType::VaultSealed)
+    }
+
+    /// Unseals; denied with audit_failed or compromised. Deferred
+    /// audit events (e.g. a VaultSealed append that hit lock
+    /// contention) are flushed first, so unsealing never happens
+    /// without the seal on record.
     pub fn unseal(&mut self) -> Result<(), VaultError> {
+        if self.audit_failed.get() {
+            return Err(VaultError::AuditWriteFailed);
+        }
+        self.flush_pending_events()?;
         self.state = self.state.transition_to(VaultState::Unlocked)?;
         Ok(())
     }
 
-    /// Marks the session as compromised. All further operations are
-    /// refused; the caller must drop the session.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`VaultError::StateTransition`] if the session is already
-    /// locked or compromised.
+    /// Marks compromised: wipes secrets first, then durable quarantine
+    /// under vault lock. Err leaves session compromised; lock retries.
     pub fn mark_compromised(&mut self) -> Result<(), VaultError> {
-        self.state = self.state.transition_to(VaultState::Compromised)?;
+        if self.state != VaultState::Compromised {
+            self.state = self.state.transition_to(VaultState::Compromised)?;
+        }
+        self.wipe_secrets();
+        let _guard = acquire_vault_lock(&self.vault.path, "mark_compromised")?;
+        let print = quarantine_locked(&self.vault.path)?;
+        self.expected_fingerprint.set(print);
+        self.vault.fingerprint = print;
+        self.vault.quarantined = true;
+        self.quarantine_confirmed.set(true);
         Ok(())
     }
 
@@ -856,24 +1350,36 @@ impl Session {
         Ok(identity_id)
     }
 
-    /// Returns an iterator over all identities in the vault.
-    pub fn list_identities(&self) -> impl Iterator<Item = &Identity> {
-        self.body.identities.iter()
+    /// Non-secret identity summaries (Unlocked/Sealed).
+    pub fn list_identities(&self) -> Result<Vec<IdentitySummary>, VaultError> {
+        self.require_not_compromised("list_identities")?;
+        Ok(self
+            .body
+            .identities
+            .iter()
+            .map(IdentitySummary::from)
+            .collect())
+    }
+    /// Non-secret identity summary.
+    pub fn find_identity(&self, id: &IdentityId) -> Result<Option<IdentitySummary>, VaultError> {
+        self.require_not_compromised("find_identity")?;
+        Ok(self.body.find_identity(id).map(IdentitySummary::from))
+    }
+    /// Full identity detail, unlocked only.
+    pub fn identity_record(&self, id: &IdentityId) -> Result<Option<&Identity>, VaultError> {
+        self.require_unlocked("identity_record")?;
+        Ok(self.body.find_identity(id))
+    }
+    /// Full identity records, unlocked only.
+    pub fn identity_records(&self) -> Result<Vec<&Identity>, VaultError> {
+        self.require_unlocked("identity_records")?;
+        Ok(self.body.identities.iter().collect())
     }
 
-    /// Returns the identity with `id`, if present.
-    #[must_use]
-    pub fn find_identity(&self, id: &IdentityId) -> Option<&Identity> {
-        self.body.find_identity(id)
-    }
-
-    /// Returns a mutable reference to the identity with `id`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`VaultError::StateDenied`] if the session is sealed or
-    /// compromised.
-    pub fn find_identity_mut(
+    /// Mutable identity reference, test-only for the same reason as
+    /// `find_key_mut`.
+    #[cfg(test)]
+    pub(crate) fn find_identity_mut(
         &mut self,
         id: &IdentityId,
     ) -> Result<Option<&mut Identity>, VaultError> {
@@ -882,9 +1388,9 @@ impl Session {
     }
 
     /// Returns the number of identities in the vault.
-    #[must_use]
-    pub fn identity_count(&self) -> usize {
-        self.body.identity_count()
+    pub fn identity_count(&self) -> Result<usize, VaultError> {
+        self.require_not_compromised("identity_count")?;
+        Ok(self.body.identity_count())
     }
 
     /// Signs `message` on behalf of the identity.
@@ -934,7 +1440,7 @@ impl Session {
 
         // Unwrap the seed, reconstruct the signing key, sign.
         let seed_bytes = super::wrapping::unwrap_with_cipher(
-            self.cipher(),
+            self.cipher_unchecked(),
             record.material.bytes(),
             self.kek.as_ref(),
             &identity.signing_key,
@@ -962,6 +1468,7 @@ impl Session {
         message: &[u8],
         signature: &Signature,
     ) -> Result<(), VaultError> {
+        self.require_not_compromised("identity_verify")?;
         let identity = self
             .body
             .find_identity(id)
@@ -1218,7 +1725,7 @@ impl Session {
 
         // Unwrap the seed, rebuild the signing key, issue.
         let seed_bytes = super::wrapping::unwrap_with_cipher(
-            self.cipher(),
+            self.cipher_unchecked(),
             record.material.bytes(),
             self.kek.as_ref(),
             credential_key_id,
@@ -1292,14 +1799,20 @@ impl Session {
     /// [`VaultError::IdentityNotFound`] if the issuer is not in the
     /// vault.
     pub fn verify_credential(&self, bytes: &[u8]) -> Result<Credential, VaultError> {
+        self.require_not_compromised("verify_credential")?;
         // Parse once to learn who the issuer is.
         let credential: Credential = crate::vault::from_slice(bytes)?;
 
-        self.check_policy(
+        // Public verification is allowed while Sealed and with
+        // audit_failed; in those states it must not append (a write
+        // to the log) nor fail because the log is unavailable.
+        let audit_verification = self.state == VaultState::Unlocked && !self.audit_failed.get();
+        self.check_policy_audited(
             PolicyOperation::CredentialVerify,
             credential.issuer.as_str(),
             None,
             Some(&credential.issuer),
+            audit_verification,
         )?;
 
         let identity = self
@@ -1349,7 +1862,9 @@ impl Session {
             .public_key_bytes()
             .ok_or_else(|| VaultError::MissingPublicKey(credential.issuer_key_id.clone()))?;
         let verified = Credential::verify_with_public_key(bytes, pk_bytes)?;
-        self.log_event(verified.issuer.as_str(), EventType::CredentialVerified)?;
+        if audit_verification {
+            self.log_event(verified.issuer.as_str(), EventType::CredentialVerified)?;
+        }
         Ok(verified)
     }
 
@@ -1392,7 +1907,7 @@ impl Session {
             .ok_or_else(|| LifecycleError::KeyNotFound(key_id.clone()))?;
 
         let bytes = envelope::build_envelope_with_vault_cipher(
-            self.cipher(),
+            self.cipher_unchecked(),
             self.kek.as_ref(),
             record,
             plaintext,
@@ -1416,9 +1931,9 @@ impl Session {
         self.require_writes_allowed()?;
         self.check_policy(PolicyOperation::EnvelopeOpen, "envelope", None, None)?;
 
-        let lookup = |id: &KeyId| self.body.find_key(id).cloned();
+        let lookup = |id: &KeyId| self.body.find_key(id);
         let plaintext = envelope::open_envelope_with_vault_cipher(
-            self.cipher(),
+            self.cipher_unchecked(),
             self.kek.as_ref(),
             envelope_bytes,
             lookup,
@@ -1461,15 +1976,29 @@ impl Session {
             .find_key(key_id)
             .ok_or_else(|| LifecycleError::KeyNotFound(key_id.clone()))?;
 
-        let path = super::file_ops::encrypt_file_with_key_and_cipher(
+        // Produce to staging, audit, then publish: no delivered
+        // output without its event, and no event for undelivered
+        // output beyond a hard-link race after the absence check.
+        let destination = super::file_ops::encrypted_path_for(input.as_ref());
+        ensure_destination_absent(&destination)?;
+        let staged = staged_temp_path(&destination)?;
+        if let Err(error) = super::file_ops::encrypt_file_with_key_and_cipher_to(
             input,
-            self.cipher(),
+            &staged,
+            self.cipher_unchecked(),
             self.kek.as_ref(),
             record,
             metadata,
-        )?;
-        self.log_event(key_id.as_str(), EventType::EnvelopeSealed)?;
-        Ok(path)
+        ) {
+            let _ = fs::remove_file(&staged);
+            return Err(error.into());
+        }
+        if let Err(error) = self.log_event(key_id.as_str(), EventType::EnvelopeSealed) {
+            let _ = fs::remove_file(&staged);
+            return Err(error);
+        }
+        publish_staged(&staged, &destination)?;
+        Ok(destination)
     }
 
     /// Decrypts an envelope file previously produced by
@@ -1488,16 +2017,25 @@ impl Session {
         self.require_writes_allowed()?;
         self.check_policy(PolicyOperation::EnvelopeOpen, "envelope-file", None, None)?;
 
-        let lookup = |id: &KeyId| self.body.find_key(id).cloned();
-        super::file_ops::decrypt_file_with_key_and_cipher(
+        let destination = output.as_ref().to_path_buf();
+        ensure_destination_absent(&destination)?;
+        let staged = staged_temp_path(&destination)?;
+        let lookup = |id: &KeyId| self.body.find_key(id);
+        if let Err(error) = super::file_ops::decrypt_file_with_key_and_cipher(
             input,
-            output,
-            self.cipher(),
+            &staged,
+            self.cipher_unchecked(),
             self.kek.as_ref(),
             lookup,
-        )?;
-        self.log_event("envelope-file", EventType::EnvelopeOpened)?;
-        Ok(())
+        ) {
+            let _ = fs::remove_file(&staged);
+            return Err(error.into());
+        }
+        if let Err(error) = self.log_event("envelope-file", EventType::EnvelopeOpened) {
+            let _ = fs::remove_file(&staged);
+            return Err(error);
+        }
+        publish_staged(&staged, &destination)
     }
 
     /// Encrypt a file with cooperative cancellation and backend progress events.
@@ -1531,9 +2069,13 @@ impl Session {
             .find_key(key_id)
             .ok_or_else(|| VaultError::from(LifecycleError::KeyNotFound(key_id.clone())))?;
         progress(OperationProgress::phase(OperationPhase::Preparing));
-        let path = super::file_ops::encrypt_file_with_key_and_cipher_controlled(
+        let destination = super::file_ops::encrypted_path_for(input.as_ref());
+        ensure_destination_absent(&destination)?;
+        let staged = staged_temp_path(&destination)?;
+        let produced = super::file_ops::encrypt_file_with_key_and_cipher_controlled_to(
             input,
-            self.cipher(),
+            &staged,
+            self.cipher_unchecked(),
             self.kek.as_ref(),
             record,
             metadata,
@@ -1543,10 +2085,22 @@ impl Session {
         .map_err(|error| match error {
             OperationError::Cancelled(cancelled) => OperationError::Cancelled(cancelled),
             OperationError::Failed(error) => OperationError::Failed(VaultError::Envelope(error)),
-        })?;
-        self.log_event(key_id.as_str(), EventType::EnvelopeSealed)?;
+        });
+        if let Err(error) = produced {
+            let _ = fs::remove_file(&staged);
+            return Err(error);
+        }
+        if let Err(error) = control.check_cancelled() {
+            let _ = fs::remove_file(&staged);
+            return Err(OperationError::Cancelled(error));
+        }
+        if let Err(error) = self.log_event(key_id.as_str(), EventType::EnvelopeSealed) {
+            let _ = fs::remove_file(&staged);
+            return Err(error.into());
+        }
+        publish_staged(&staged, &destination)?;
         progress(OperationProgress::phase(OperationPhase::Completed));
-        Ok(path)
+        Ok(destination)
     }
 
     /// Decrypt a file with cooperative cancellation and backend progress events.
@@ -1563,11 +2117,14 @@ impl Session {
         self.require_writes_allowed()?;
         self.check_policy(PolicyOperation::EnvelopeOpen, "envelope-file", None, None)?;
         progress(OperationProgress::phase(OperationPhase::Preparing));
-        let lookup = |id: &KeyId| self.body.find_key(id).cloned();
-        super::file_ops::decrypt_file_with_key_and_cipher_controlled(
+        let destination = output.as_ref().to_path_buf();
+        ensure_destination_absent(&destination)?;
+        let staged = staged_temp_path(&destination)?;
+        let lookup = |id: &KeyId| self.body.find_key(id);
+        let produced = super::file_ops::decrypt_file_with_key_and_cipher_controlled(
             input,
-            output,
-            self.cipher(),
+            &staged,
+            self.cipher_unchecked(),
             self.kek.as_ref(),
             lookup,
             control,
@@ -1576,8 +2133,20 @@ impl Session {
         .map_err(|error| match error {
             OperationError::Cancelled(cancelled) => OperationError::Cancelled(cancelled),
             OperationError::Failed(error) => OperationError::Failed(VaultError::Envelope(error)),
-        })?;
-        self.log_event("envelope-file", EventType::EnvelopeOpened)?;
+        });
+        if let Err(error) = produced {
+            let _ = fs::remove_file(&staged);
+            return Err(error);
+        }
+        if let Err(error) = control.check_cancelled() {
+            let _ = fs::remove_file(&staged);
+            return Err(OperationError::Cancelled(error));
+        }
+        if let Err(error) = self.log_event("envelope-file", EventType::EnvelopeOpened) {
+            let _ = fs::remove_file(&staged);
+            return Err(error.into());
+        }
+        publish_staged(&staged, &destination)?;
         progress(OperationProgress::phase(OperationPhase::Completed));
         Ok(())
     }
@@ -1860,7 +2429,7 @@ impl Session {
         if self.state.allows_writes() {
             Ok(())
         } else {
-            Err(VaultError::StateDenied { state: self.state })
+            Err(self.denied("write"))
         }
     }
 
@@ -1872,9 +2441,9 @@ impl Session {
     ///
     /// `None` means the policy engine is not active: every operation
     /// is allowed.
-    #[must_use]
-    pub fn policies(&self) -> Option<&PolicySet> {
-        self.body.policies.as_ref()
+    pub fn policies(&self) -> Result<Option<&PolicySet>, VaultError> {
+        self.require_not_compromised("policies")?;
+        Ok(self.body.policies.as_ref())
     }
 
     /// Activates a policy set for the current session.
@@ -1932,16 +2501,37 @@ impl Session {
     /// the change cannot be persisted.
     pub fn set_audit_dir(&mut self, audit_dir: &Path) -> Result<(), VaultError> {
         self.require_writes_allowed()?;
+        if self.body.pending_audit_operation.is_some() {
+            return Err(VaultError::Corrupt(
+                "pending audit operation must complete first",
+            ));
+        }
 
-        // Open the log first so a bad path fails before we touch the
-        // body.
+        // Opening the log can write (anchor repair, epoch-transition
+        // completion), so it happens under vault→audit locks after
+        // generation revalidation, never unlocked.
         let resolved = resolve_audit_path(&self.vault.path, audit_dir);
+        let vault_guard = acquire_vault_lock(&self.vault.path, "set_audit_dir")?;
+        let audit_guard = acquire_audit_lock(&resolved, "set_audit_dir")?;
+        self.validate_generation_locked()?;
         let log = open_audit_log(&resolved, &self.body, self.kek.as_ref())?;
 
         self.body.audit_anchor = log.head_event_hash().map(ToOwned::to_owned);
+        *self.expected_audit_head.borrow_mut() = log.head_event_hash().map(ToOwned::to_owned);
         *self.audit.borrow_mut() = Some(log);
         self.body.audit_dir = Some(audit_dir.to_string_lossy().into_owned());
-        self.log_event("vault", EventType::AuditConfigured)?;
+        let appended = self.append_locked(
+            &vault_guard,
+            Some(&audit_guard),
+            "vault",
+            EventType::AuditConfigured,
+            EventOutcome::Success,
+            Self::commit_context(&EventType::AuditConfigured, EventOutcome::Success, &[]),
+        );
+        if let Err(error) = appended {
+            self.audit_failed.set(true);
+            return Err(error);
+        }
         Ok(())
     }
 
@@ -1956,12 +2546,35 @@ impl Session {
     /// or compromised.
     pub fn remove_audit_dir(&mut self) -> Result<(), VaultError> {
         self.require_writes_allowed()?;
+        if self.body.pending_audit_operation.is_some() {
+            return Err(VaultError::Corrupt(
+                "pending audit operation must complete first",
+            ));
+        }
         // Record the administrative removal while the authenticated
-        // audit sink is still active. The event is durable before the
-        // sink is detached.
-        self.log_event("vault", EventType::AuditRemoved)?;
-        if let Some(log) = self.audit.borrow().as_ref() {
-            self.body.audit_anchor = log.head_event_hash().map(ToOwned::to_owned);
+        // audit sink is still active, holding vault→audit locks
+        // through the detach so no append can slip in between.
+        if let Some(dir) = self.body.audit_dir.clone() {
+            let resolved = resolve_audit_path(&self.vault.path, Path::new(&dir));
+            let vault_guard = acquire_vault_lock(&self.vault.path, "remove_audit_dir")?;
+            let audit_guard = acquire_audit_lock(&resolved, "remove_audit_dir")?;
+            let appended = self.append_locked(
+                &vault_guard,
+                Some(&audit_guard),
+                "vault",
+                EventType::AuditRemoved,
+                EventOutcome::Success,
+                Self::commit_context(&EventType::AuditRemoved, EventOutcome::Success, &[]),
+            );
+            if let Err(error) = appended {
+                if !matches!(error, VaultError::VaultBusy { .. }) {
+                    self.audit_failed.set(true);
+                }
+                return Err(error);
+            }
+            if let Some(log) = self.audit.borrow().as_ref() {
+                self.body.audit_anchor = log.head_event_hash().map(ToOwned::to_owned);
+            }
         }
         self.body.audit_dir = None;
         *self.audit.borrow_mut() = None;
@@ -1969,9 +2582,9 @@ impl Session {
     }
 
     /// Returns the configured audit directory, if any.
-    #[must_use]
-    pub fn audit_dir(&self) -> Option<&str> {
-        self.body.audit_dir.as_deref()
+    pub fn audit_dir(&self) -> Result<Option<&str>, VaultError> {
+        self.require_not_compromised("audit_dir")?;
+        Ok(self.body.audit_dir.as_deref())
     }
 
     // =========================================================================
@@ -1994,8 +2607,18 @@ impl Session {
         audit_dir: impl AsRef<std::path::Path>,
     ) -> Result<(), VaultError> {
         self.require_writes_allowed()?;
+        if self.body.pending_audit_operation.is_some() {
+            return Err(VaultError::Corrupt(
+                "pending audit operation must complete first",
+            ));
+        }
+        // Opening can write recovery state; hold vault→audit locks.
+        let _vault_guard = acquire_vault_lock(&self.vault.path, "enable_audit")?;
+        let _audit_guard = acquire_audit_lock(audit_dir.as_ref(), "enable_audit")?;
+        self.validate_generation_locked()?;
         let log = open_audit_log(audit_dir.as_ref(), &self.body, self.kek.as_ref())?;
         self.body.audit_anchor = log.head_event_hash().map(ToOwned::to_owned);
+        *self.expected_audit_head.borrow_mut() = log.head_event_hash().map(ToOwned::to_owned);
         *self.audit.borrow_mut() = Some(log);
         self.body.audit_dir = Some(audit_dir.as_ref().to_string_lossy().into_owned());
         Ok(())
@@ -2008,9 +2631,15 @@ impl Session {
     /// be completed from the durable current-epoch marker.
     pub fn rotate_audit_key(&mut self) -> Result<(), VaultError> {
         self.require_writes_allowed()?;
-        if self.audit.borrow().is_none() {
-            return Err(VaultError::Corrupt("audit logging is not enabled"));
-        }
+        let audit_dir = self
+            .body
+            .audit_dir
+            .clone()
+            .ok_or(VaultError::Corrupt("audit logging is not enabled"))?;
+        let resolved = resolve_audit_path(&self.vault.path, Path::new(&audit_dir));
+        let vault_guard = acquire_vault_lock(&self.vault.path, "rotate_audit_key")?;
+        let _audit_guard = acquire_audit_lock(&resolved, "rotate_audit_key")?;
+        self.validate_append_locked()?;
         if self.body.audit_key_epochs.is_empty() {
             let legacy = audit_key(self.kek.as_ref())?;
             self.body
@@ -2022,22 +2651,23 @@ impl Session {
         let mut key = Zeroizing::new([0u8; 32]);
         rng.fill_bytes(&mut epoch)?;
         rng.fill_bytes(key.as_mut())?;
-        if epoch == [0u8; 16]
-            || self
-                .body
-                .audit_key_epochs
-                .iter()
-                .any(|entry| entry.id() == &epoch)
-        {
+        if epoch == [0u8; 16] || self.body.audit_key_epochs.iter().any(|e| e.id() == &epoch) {
             return Err(VaultError::Corrupt("audit key epoch identifier collision"));
         }
         self.body
             .audit_key_epochs
             .push(AuditKeyEpoch::new(epoch, *key));
         self.body.audit_current_epoch = Some(epoch);
-        // Persist the key before creating any segment that depends on it.
-        self.vault.write_body(&self.body, &self.kek)?;
-        {
+        // Commit point: keyring + current epoch durable in vault.
+        if let Err(error) = self.persist_body_locked(&vault_guard) {
+            // In-memory epoch diverged from the log; never persist
+            // further from this session.
+            self.audit_failed.set(true);
+            return Err(error);
+        }
+        #[cfg(test)]
+        test_hooks::maybe_kill("rotate_after_commit");
+        let transition = (|| {
             let mut audit = self.audit.borrow_mut();
             let log = audit
                 .as_mut()
@@ -2045,15 +2675,24 @@ impl Session {
             log.add_key_epoch(epoch, &key)?;
             log.rotate_to_epoch(epoch)?;
             self.body.audit_anchor = log.head_event_hash().map(ToOwned::to_owned);
+            *self.expected_audit_head.borrow_mut() = log.head_event_hash().map(ToOwned::to_owned);
+            Ok::<(), VaultError>(())
+        })();
+        if let Err(error) = transition {
+            self.audit_failed.set(true);
+            return Err(error);
         }
-        self.vault.write_body(&self.body, &self.kek)?;
+        if let Err(error) = self.persist_body_locked(&vault_guard) {
+            self.audit_failed.set(true);
+            return Err(error);
+        }
         Ok(())
     }
 
     /// Returns `true` if the session has an audit log enabled.
-    #[must_use]
-    pub fn has_audit(&self) -> bool {
-        self.audit.borrow().is_some()
+    pub fn has_audit(&self) -> Result<bool, VaultError> {
+        self.require_not_compromised("has_audit")?;
+        Ok(self.audit.borrow().is_some())
     }
 
     /// Appends a success event to the audit log, if one is enabled.
@@ -2061,11 +2700,134 @@ impl Session {
     /// Returns `Ok(())` when no log is configured. Returns an error
     /// when a log is configured but the write fails, which causes the
     /// caller's operation to fail.
+    fn commit_context(event_type: &EventType, outcome: EventOutcome, extra: &[u8]) -> Vec<u8> {
+        let base: &[u8] = if outcome != EventOutcome::Success {
+            b"commit=none"
+        } else {
+            match event_type {
+                EventType::IdentitySigned
+                | EventType::CredentialIssued
+                | EventType::CredentialVerified
+                | EventType::EnvelopeSealed
+                | EventType::EnvelopeOpened
+                | EventType::KeyUsed
+                | EventType::KeyExported
+                | EventType::BackupExported
+                | EventType::BackupImported => b"commit=external",
+                EventType::MigrationPerformed => b"commit=durable",
+                EventType::VaultLocked => b"commit=pending_persist",
+                EventType::SessionEnded => b"commit=durable",
+                _ => b"commit=session",
+            }
+        };
+        let mut context = base.to_vec();
+        if !extra.is_empty() {
+            context.push(b';');
+            context.extend_from_slice(extra);
+        }
+        context
+    }
+
+    fn session_epoch(&self) -> [u8; 16] {
+        self.body.audit_current_epoch.unwrap_or([0u8; 16])
+    }
+
+    /// Validates committed generation/epoch and audit tail. Caller holds
+    /// vault lock and, when audit exists, audit lock.
+    fn validate_append_locked(&self) -> Result<(), VaultError> {
+        let bytes = fs::read(&self.vault.path)?;
+        if is_tombstone(&bytes) {
+            return Err(VaultError::Compromised);
+        }
+        if fingerprint(&bytes) != self.expected_fingerprint.get() {
+            // Classify only: decrypt committed body with session KEK to
+            // read its epoch, then wipe it without adopting anything.
+            let committed_epoch = Vault::decrypt_body(&bytes, &self.kek).ok().map(|mut body| {
+                let epoch = body.audit_current_epoch.unwrap_or([0u8; 16]);
+                body.wipe();
+                epoch
+            });
+            return Err(match committed_epoch {
+                Some(epoch) if epoch != self.session_epoch() => VaultError::AuditEpochStale {
+                    session_epoch: self.session_epoch(),
+                    committed_epoch: epoch,
+                },
+                _ => VaultError::ConcurrentModification,
+            });
+        }
+        if let Some(dir) = self.body.audit_dir.as_deref() {
+            let resolved = resolve_audit_path(&self.vault.path, Path::new(dir));
+            let (mut keys, _) = audit_keyring(&self.body, self.kek.as_ref())?;
+            let tail = crate::storage::audit_log::AuditLog::inspect_tail(&resolved, &keys);
+            for (_, key) in &mut keys {
+                key.zeroize();
+            }
+            if let Some(tail) = tail? {
+                if tail.epoch != self.session_epoch() {
+                    return Err(VaultError::AuditEpochStale {
+                        session_epoch: self.session_epoch(),
+                        committed_epoch: tail.epoch,
+                    });
+                }
+                if tail.head != *self.expected_audit_head.borrow() {
+                    return Err(VaultError::ConcurrentModification);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn append_locked(
+        &self,
+        _vault_guard: &FileLockGuard,
+        _audit_guard: Option<&FileLockGuard>,
+        subject: &str,
+        event_type: EventType,
+        outcome: EventOutcome,
+        context: Vec<u8>,
+    ) -> Result<(), VaultError> {
+        if self.audit.borrow().is_none() {
+            return Ok(());
+        }
+        self.validate_append_locked()?;
+        let mut audit_ref = self.audit.borrow_mut();
+        let log = audit_ref.as_mut().expect("checked");
+        if log.is_poisoned()
+            || log.current_epoch() != self.session_epoch()
+            || log.tail_epoch() != self.session_epoch()
+        {
+            self.audit_failed.set(true);
+            return Err(VaultError::AuditEpochStale {
+                session_epoch: self.session_epoch(),
+                committed_epoch: log.tail_epoch(),
+            });
+        }
+        let spec = AuditEventSpec::new(event_type)
+            .with_actor("session")
+            .with_subject(subject)
+            .with_outcome(outcome)
+            .with_context(context);
+        let now = Timestamp::now().map_err(|error| {
+            self.audit_failed.set(true);
+            VaultError::Timestamp(error)
+        })?;
+        match log.append(now, spec) {
+            Ok(_) => {
+                *self.expected_audit_head.borrow_mut() =
+                    log.head_event_hash().map(ToOwned::to_owned);
+                Ok(())
+            }
+            Err(error) => {
+                self.audit_failed.set(true);
+                Err(error.into())
+            }
+        }
+    }
+
     fn log_event(&self, subject: &str, event_type: EventType) -> Result<(), VaultError> {
         self.log_event_with_outcome(subject, event_type, EventOutcome::Success)
     }
 
-    /// Appends an event with the given outcome to the audit log.
     fn log_event_with_outcome(
         &self,
         subject: &str,
@@ -2080,25 +2842,186 @@ impl Session {
         subject: &str,
         event_type: EventType,
         outcome: EventOutcome,
-        context: Vec<u8>,
+        extra: Vec<u8>,
     ) -> Result<(), VaultError> {
-        let mut audit_ref = self.audit.borrow_mut();
-        if let Some(log) = audit_ref.as_mut() {
-            let spec = AuditEventSpec::new(event_type)
-                .with_actor("session")
-                .with_subject(subject)
-                .with_outcome(outcome)
-                .with_context(context);
-            let now = Timestamp::now().map_err(|error| {
-                self.audit_failed.set(true);
-                VaultError::Timestamp(error)
-            })?;
-            if let Err(err) = log.append(now, spec) {
-                self.audit_failed.set(true);
-                return Err(err.into());
+        if self.audit.borrow().is_none() {
+            return Ok(());
+        }
+        let context = Self::commit_context(&event_type, outcome, &extra);
+        // Earlier deferred events go first, preserving order. If
+        // contention persists, this event queues behind them instead
+        // of being lost: the caller's mutation stays in memory and
+        // cannot become durable until the queue flushes at lock.
+        if let Err(error) = self.flush_pending_events() {
+            if matches!(error, VaultError::VaultBusy { .. }) {
+                self.pending_events.borrow_mut().push(PendingEvent {
+                    subject: subject.to_string(),
+                    event_type,
+                    outcome,
+                    context,
+                });
+            }
+            return Err(error);
+        }
+        match self.try_append(subject, &event_type, outcome, &context) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                if matches!(error, VaultError::VaultBusy { .. }) {
+                    self.pending_events.borrow_mut().push(PendingEvent {
+                        subject: subject.to_string(),
+                        event_type,
+                        outcome,
+                        context,
+                    });
+                } else {
+                    self.audit_failed.set(true);
+                }
+                Err(error)
             }
         }
+    }
+
+    /// One append attempt under vault→audit locks.
+    fn try_append(
+        &self,
+        subject: &str,
+        event_type: &EventType,
+        outcome: EventOutcome,
+        context: &[u8],
+    ) -> Result<(), VaultError> {
+        let vault_guard = acquire_vault_lock(&self.vault.path, "audit_append")?;
+        let audit_dir = self
+            .body
+            .audit_dir
+            .clone()
+            .ok_or(VaultError::Corrupt("audit log without audit_dir"))?;
+        let resolved = resolve_audit_path(&self.vault.path, Path::new(&audit_dir));
+        let audit_guard =
+            acquire_audit_lock(&resolved, "audit_append").map_err(|error| match error {
+                VaultError::Io(io) => VaultError::Audit(crate::storage::DbError::Io(io)),
+                other => other,
+            })?;
+        self.append_locked(
+            &vault_guard,
+            Some(&audit_guard),
+            subject,
+            event_type.clone(),
+            outcome,
+            context.to_vec(),
+        )
+    }
+
+    /// Flushes events deferred by lock contention, in order.
+    /// `VaultBusy` leaves the queue intact for a later retry; any
+    /// other failure poisons the session (`audit_failed`).
+    fn flush_pending_events(&self) -> Result<(), VaultError> {
+        loop {
+            let front = {
+                let queue = self.pending_events.borrow();
+                queue.first().map(|event| {
+                    (
+                        event.subject.clone(),
+                        event.event_type.clone(),
+                        event.outcome,
+                        event.context.clone(),
+                    )
+                })
+            };
+            let Some((subject, event_type, outcome, context)) = front else {
+                return Ok(());
+            };
+            match self.try_append(&subject, &event_type, outcome, &context) {
+                Ok(()) => {
+                    self.pending_events.borrow_mut().remove(0);
+                }
+                Err(error) => {
+                    if !matches!(error, VaultError::VaultBusy { .. }) {
+                        self.audit_failed.set(true);
+                    }
+                    return Err(error);
+                }
+            }
+        }
+    }
+
+    /// Completes pending audit operation. Caller holds both locks and
+    /// audit log is open/verified.
+    fn recover_pending_audit_locked(
+        &mut self,
+        vault_guard: &FileLockGuard,
+        audit_guard: &FileLockGuard,
+    ) -> Result<(), VaultError> {
+        let Some(pending) = self.body.pending_audit_operation.clone() else {
+            return Ok(());
+        };
+        let needle = format!("pending_op:{}", hex::encode(pending.op_id));
+        let exists = {
+            let audit = self.audit.borrow();
+            let log = audit
+                .as_ref()
+                .ok_or(VaultError::Corrupt("pending audit without log"))?;
+            log.contains_context(needle.as_bytes())?
+        };
+        if !exists {
+            let extra = format!(
+                "pending_op:{};from={};to={};initiated_at={}",
+                hex::encode(pending.op_id),
+                pending.from_cipher,
+                pending.to_cipher,
+                pending.initiated_at.as_secs()
+            );
+            self.append_locked(
+                vault_guard,
+                Some(audit_guard),
+                "vault",
+                EventType::MigrationPerformed,
+                EventOutcome::Success,
+                Self::commit_context(
+                    &EventType::MigrationPerformed,
+                    EventOutcome::Success,
+                    extra.as_bytes(),
+                ),
+            )?;
+        }
+        self.body.pending_audit_operation = None;
+        if let Some(log) = self.audit.borrow().as_ref() {
+            self.body.audit_anchor = log.head_event_hash().map(ToOwned::to_owned);
+        }
+        self.persist_body_locked(vault_guard)?;
         Ok(())
+    }
+
+    /// Persists current body. Caller holds vault lock; generation is
+    /// revalidated before rename.
+    fn persist_body_locked(&mut self, _vault_guard: &FileLockGuard) -> Result<(), VaultError> {
+        let current = fs::read(&self.vault.path)?;
+        if is_tombstone(&current) {
+            return Err(VaultError::Compromised);
+        }
+        if fingerprint(&current) != self.expected_fingerprint.get() {
+            return Err(VaultError::ConcurrentModification);
+        }
+        let header = self.vault.header.clone();
+        match self.vault.write_body_locked(&self.body, &self.kek, &header) {
+            Ok(print) => {
+                self.expected_fingerprint.set(print);
+                self.vault.fingerprint = print;
+                Ok(())
+            }
+            Err(error) => {
+                if let Some(print) = error.committed {
+                    // Rename committed, directory sync unconfirmed:
+                    // adopt the new generation so the session is not
+                    // stranded on a stale fingerprint, and poison
+                    // further persistence (close_discard / reopen;
+                    // the durable anchor already covers the events).
+                    self.expected_fingerprint.set(print);
+                    self.vault.fingerprint = print;
+                    self.audit_failed.set(true);
+                }
+                Err(error.source)
+            }
+        }
     }
 
     /// Checks the vault's policy engine for the given operation.
@@ -2118,6 +3041,17 @@ impl Session {
         subject: &str,
         key: Option<(&KeyId, KeyStatus)>,
         identity: Option<&IdentityId>,
+    ) -> Result<(), VaultError> {
+        self.check_policy_audited(operation, subject, key, identity, true)
+    }
+
+    fn check_policy_audited(
+        &self,
+        operation: PolicyOperation,
+        subject: &str,
+        key: Option<(&KeyId, KeyStatus)>,
+        identity: Option<&IdentityId>,
+        audit_denial: bool,
     ) -> Result<(), VaultError> {
         let Some(policies) = self.body.policies.as_ref() else {
             return Ok(());
@@ -2140,8 +3074,11 @@ impl Session {
             return Ok(());
         }
 
-        // Deny or no decision: record and refuse.
-        self.log_event_with_outcome(subject, EventType::KeyAccessDenied, EventOutcome::Denied)?;
+        // Deny or no decision: record (unless this is a public
+        // verification in a state that must not write) and refuse.
+        if audit_denial {
+            self.log_event_with_outcome(subject, EventType::KeyAccessDenied, EventOutcome::Denied)?;
+        }
         Err(VaultError::PolicyDenied(decision))
     }
 
@@ -2157,7 +3094,12 @@ impl Session {
     /// it upgrades the header to explicit v2 AES-256-GCM.
     pub fn migrate_cipher(&mut self, target: VaultCipher) -> Result<MigrationReport, VaultError> {
         self.require_writes_allowed()?;
-        let from = self.cipher();
+        if self.body.pending_audit_operation.is_some() {
+            return Err(VaultError::Corrupt(
+                "pending audit operation must complete first",
+            ));
+        }
+        let from = self.cipher_unchecked();
         if from == target && self.vault.header.version == super::header::FORMAT_VERSION {
             return Ok(MigrationReport {
                 from,
@@ -2165,8 +3107,7 @@ impl Session {
                 changed: false,
             });
         }
-        // Work on a clone so a failure cannot corrupt the live session.
-        let mut body = self.body.clone();
+        let mut body = self.body.deep_copy_for_replacement();
         Self::rewrap_body_keys(
             &mut body,
             self.kek.as_ref(),
@@ -2177,21 +3118,100 @@ impl Session {
         let mut header = self.vault.header.clone();
         header.version = super::header::FORMAT_VERSION;
         header.cipher = Some(target);
-        // Audit before publication: an audit failure must refuse migration.
-        // Subject/context carry only the non-secret cipher identifiers.
-        self.log_event_with_context(
-            "vault",
-            EventType::MigrationPerformed,
-            EventOutcome::Success,
-            format!("{}->{}", from.as_str(), target.as_str()).into_bytes(),
-        )?;
-        if let Some(log) = self.audit.borrow().as_ref() {
-            body.audit_anchor = log.head_event_hash().map(ToOwned::to_owned);
+        let has_audit = self.audit.borrow().is_some();
+        let pending = if has_audit {
+            let rng = OsRandomSource::new();
+            let mut op_id = [0u8; 16];
+            rng.fill_bytes(&mut op_id)?;
+            Some(PendingAuditOperation {
+                op_id,
+                kind: PendingAuditOperationKind::MigrationPerformed,
+                from_cipher: from.as_str().to_string(),
+                to_cipher: target.as_str().to_string(),
+                initiated_at: Timestamp::now()?,
+            })
+        } else {
+            None
+        };
+        body.pending_audit_operation = pending.clone();
+        let vault_guard = acquire_vault_lock(&self.vault.path, "migrate_cipher")?;
+        let audit_guard = if let Some(dir) = self.body.audit_dir.clone() {
+            Some(acquire_audit_lock(
+                &resolve_audit_path(&self.vault.path, Path::new(&dir)),
+                "migrate_cipher",
+            )?)
+        } else {
+            None
+        };
+        if has_audit {
+            self.validate_append_locked()?;
+        } else {
+            let current = fs::read(&self.vault.path)?;
+            if is_tombstone(&current) {
+                return Err(VaultError::Compromised);
+            }
+            if fingerprint(&current) != self.expected_fingerprint.get() {
+                return Err(VaultError::ConcurrentModification);
+            }
         }
-        self.vault
-            .write_body_with_header(&body, &self.kek, &header)?;
-        self.body = body;
+        // Single atomic commit of migrated body + pending intention.
+        let print = match self.vault.write_body_locked(&body, &self.kek, &header) {
+            Ok(print) => print,
+            Err(error) => {
+                if let Some(print) = error.committed {
+                    // Migration + pending intention are visible on
+                    // disk; adopt them in memory, poison the session,
+                    // and let reopening recover the pending event.
+                    self.expected_fingerprint.set(print);
+                    self.vault.fingerprint = print;
+                    self.vault.header = header;
+                    self.body = body;
+                    self.audit_failed.set(true);
+                }
+                return Err(error.source);
+            }
+        };
+        self.expected_fingerprint.set(print);
+        self.vault.fingerprint = print;
         self.vault.header = header;
+        self.body = body;
+        #[cfg(test)]
+        test_hooks::maybe_kill("migrate_after_commit");
+        if let (Some(pending), Some(audit_guard)) = (pending, audit_guard.as_ref()) {
+            let extra = format!(
+                "pending_op:{};from={};to={};initiated_at={}",
+                hex::encode(pending.op_id),
+                pending.from_cipher,
+                pending.to_cipher,
+                pending.initiated_at.as_secs()
+            );
+            let appended = self.append_locked(
+                &vault_guard,
+                Some(audit_guard),
+                "vault",
+                EventType::MigrationPerformed,
+                EventOutcome::Success,
+                Self::commit_context(
+                    &EventType::MigrationPerformed,
+                    EventOutcome::Success,
+                    extra.as_bytes(),
+                ),
+            );
+            if let Err(error) = appended {
+                self.audit_failed.set(true);
+                return Err(error);
+            }
+            self.body.pending_audit_operation = None;
+            if let Some(log) = self.audit.borrow().as_ref() {
+                self.body.audit_anchor = log.head_event_hash().map(ToOwned::to_owned);
+            }
+            if let Err(error) = self.persist_body_locked(&vault_guard) {
+                // Restore pending in memory to match durable body.
+                self.body.pending_audit_operation = Some(pending);
+                self.audit_failed.set(true);
+                return Err(error);
+            }
+        }
         Ok(MigrationReport {
             from,
             to: target,
@@ -2211,13 +3231,25 @@ impl Session {
             .map_err(|failure| failure.into_parts().1)
     }
 
-    /// Attempts to lock the session while preserving it if persistence fails.
-    ///
-    /// Applications that keep a session in managed state should use this
-    /// method and restore the session from SessionLockError on failure.
+    /// Locks, preserving session on persistence failure. In Compromised,
+    /// retries quarantine and returns a quarantined Vault handle (never
+    /// a healthy/unlockable vault) only after tombstone durability.
     pub fn lock_recoverable(mut self) -> Result<Vault, SessionLockError> {
+        if self.state == VaultState::Compromised {
+            return match self.mark_compromised() {
+                Ok(()) => Ok(self.vault.clone()),
+                Err(source) => Err(SessionLockError {
+                    session: Box::new(self),
+                    source,
+                }),
+            };
+        }
         match self.persist_lock() {
-            Ok(()) => Ok(self.vault.clone()),
+            Ok(()) => {
+                let vault = self.vault.clone();
+                self.wipe_secrets();
+                Ok(vault)
+            }
             Err(source) => Err(SessionLockError {
                 session: Box::new(self),
                 source,
@@ -2225,17 +3257,102 @@ impl Session {
         }
     }
 
+    /// Destructive close without persistence or audit append. Available
+    /// with audit_failed. Compromised without confirmed quarantine
+    /// returns the session so quarantine can be retried.
+    pub fn close_discard(mut self) -> Result<Vault, SessionCloseError> {
+        if self.state == VaultState::Compromised && !self.quarantine_confirmed.get() {
+            return Err(SessionCloseError {
+                session: Box::new(self),
+                source: VaultError::Compromised,
+            });
+        }
+        let vault = self.vault.clone();
+        self.wipe_secrets();
+        Ok(vault)
+    }
+
     fn persist_lock(&mut self) -> Result<(), VaultError> {
         if self.audit_failed.get() {
             return Err(VaultError::AuditWriteFailed);
         }
-        self.log_event("vault", EventType::VaultLocked)?;
-        self.log_event("session", EventType::SessionEnded)?;
-        if let Some(log) = self.audit.borrow().as_ref() {
-            self.body.audit_anchor = log.head_event_hash().map(ToOwned::to_owned);
+        self.require_not_compromised("lock")?;
+        // Deferred mutation events must be durable before VaultLocked
+        // and before the body that contains those mutations.
+        self.flush_pending_events()?;
+        let vault_guard = acquire_vault_lock(&self.vault.path, "lock")?;
+        let audit_guard = if let Some(dir) = self.body.audit_dir.clone() {
+            Some(acquire_audit_lock(
+                &resolve_audit_path(&self.vault.path, Path::new(&dir)),
+                "lock",
+            )?)
+        } else {
+            None
+        };
+        let has_audit = self.audit.borrow().is_some();
+        if has_audit {
+            self.validate_append_locked()?;
+            self.append_locked(
+                &vault_guard,
+                audit_guard.as_ref(),
+                "vault",
+                EventType::VaultLocked,
+                EventOutcome::Success,
+                Self::commit_context(&EventType::VaultLocked, EventOutcome::Success, &[]),
+            )?;
+            if let Some(log) = self.audit.borrow().as_ref() {
+                self.body.audit_anchor = log.head_event_hash().map(ToOwned::to_owned);
+            }
         }
-        self.vault.write_body(&self.body, &self.kek)?;
-        Ok(())
+        #[cfg(test)]
+        test_hooks::maybe_kill("lock_after_vault_locked");
+        match self.persist_body_locked(&vault_guard) {
+            Ok(()) => {
+                #[cfg(test)]
+                test_hooks::maybe_kill("lock_after_persist");
+                if has_audit {
+                    // Informational post-commit marker: failure never
+                    // invalidates the durable lock or returns a session.
+                    #[cfg(test)]
+                    if test_hooks::fail_session_ended() {
+                        return Ok(());
+                    }
+                    let _ = self.append_locked(
+                        &vault_guard,
+                        audit_guard.as_ref(),
+                        "session",
+                        EventType::SessionEnded,
+                        EventOutcome::Success,
+                        Self::commit_context(&EventType::SessionEnded, EventOutcome::Success, &[]),
+                    );
+                }
+                Ok(())
+            }
+            Err(error) => {
+                if has_audit {
+                    let class = match &error {
+                        VaultError::ConcurrentModification => "concurrent_modification",
+                        VaultError::Compromised => "compromised",
+                        VaultError::VaultBusy { .. } => "vault_busy",
+                        _ => "io",
+                    };
+                    let extra = format!("persist_failed={class};uncommitted_session_events=true");
+                    let _ = self.append_locked(
+                        &vault_guard,
+                        audit_guard.as_ref(),
+                        "session",
+                        EventType::SessionEnded,
+                        EventOutcome::Failure,
+                        Self::commit_context(
+                            &EventType::SessionEnded,
+                            EventOutcome::Failure,
+                            extra.as_bytes(),
+                        ),
+                    );
+                }
+                Err(error)
+            }
+        }
     }
 }
 
@@ -2274,64 +3391,6 @@ fn parse_file(bytes: &[u8]) -> Result<(VaultHeader, &[u8]), VaultError> {
     }
 
     Ok((header, rest))
-}
-
-/// Writes the vault to disk with crash-safe and durable semantics.
-///
-/// Steps:
-///
-/// 1. Serialize the file into memory.
-/// 2. Create a uniquely named temp file in the same directory as the
-///    target. Unique naming avoids collisions between concurrent writers.
-/// 3. Write the whole payload and `fsync` the temp file, so its contents
-///    are on stable storage before we publish it.
-/// 4. `rename` the temp file onto the target. On POSIX this is atomic:
-///    readers see either the old file or the new one, never a mix.
-/// 5. `fsync` the containing directory, so the rename itself survives a
-///    crash.
-///
-/// If any step fails, the original file (if it existed) is left intact.
-/// Orphan temp files are harmless and can be removed manually; we do not
-/// delete them automatically because a concurrent process might still
-/// be writing to one.
-fn write_vault_file(
-    path: &Path,
-    header_bytes: &[u8],
-    nonce: &[u8],
-    ciphertext: &[u8],
-) -> Result<(), VaultError> {
-    let header_len =
-        u32::try_from(header_bytes.len()).map_err(|_| VaultError::Corrupt("header too large"))?;
-
-    let mut out = Vec::with_capacity(
-        MAGIC.len() + HEADER_LEN_PREFIX + header_bytes.len() + nonce.len() + ciphertext.len(),
-    );
-    out.extend_from_slice(&MAGIC);
-    out.extend_from_slice(&header_len.to_be_bytes());
-    out.extend_from_slice(header_bytes);
-    out.extend_from_slice(nonce);
-    out.extend_from_slice(ciphertext);
-
-    // Atomically reserve the temporary file. A random name alone is not
-    // an exclusive-creation guarantee: an attacker or concurrent writer
-    // could pre-create it between name generation and File::create().
-    let (tmp_path, mut f) = create_unique_temp_file(path)?;
-    f.write_all(&out)?;
-    f.sync_all()?;
-    drop(f);
-
-    // Rename onto the target. If this fails, try to clean up the temp.
-    if let Err(e) = replace_file(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(VaultError::Io(e));
-    }
-    restrict_file_permissions(path)?;
-
-    // fsync the directory so the rename is durable. Best-effort on
-    // platforms that do not support directory fsync.
-    sync_parent_dir(path).map_err(VaultError::Io)?;
-
-    Ok(())
 }
 
 /// Builds a unique temp path next to `path`.
@@ -2555,6 +3614,32 @@ fn restrict_file_permissions(_path: &Path) -> Result<(), VaultError> {
 }
 
 #[cfg(test)]
+pub(crate) mod test_hooks {
+    use std::cell::Cell;
+    thread_local! {
+        static FAIL_SESSION_ENDED: Cell<bool> = const { Cell::new(false) };
+    }
+    pub(crate) fn set_fail_session_ended(value: bool) {
+        FAIL_SESSION_ENDED.with(|flag| flag.set(value));
+    }
+    pub(crate) fn fail_session_ended() -> bool {
+        FAIL_SESSION_ENDED.with(|flag| flag.replace(false))
+    }
+    /// Multiprocess test rendezvous: when NEXUSQ_TEST_KILL_AT matches,
+    /// signal readiness then park until the parent kills this process.
+    pub(crate) fn maybe_kill(point: &str) {
+        if std::env::var("NEXUSQ_TEST_KILL_AT").ok().as_deref() == Some(point) {
+            if let Ok(ready) = std::env::var("NEXUSQ_TEST_READY") {
+                let _ = std::fs::write(ready, point);
+            }
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(60));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use tempfile::TempDir;
@@ -2593,7 +3678,7 @@ mod tests {
         Vault::create(&path, b"correct horse", None).unwrap();
         let vault = Vault::open(&path).unwrap();
         let session = vault.unlock(b"correct horse").unwrap();
-        assert_eq!(session.body().key_count(), 0);
+        assert_eq!(session.body.key_count(), 0);
     }
 
     #[test]
@@ -2625,7 +3710,10 @@ mod tests {
         // Reopen and verify.
         let vault = Vault::open(&path).unwrap();
         let session = vault.unlock(b"pw").unwrap();
-        assert_eq!(session.body().metadata.label.as_deref(), Some("renamed"));
+        assert_eq!(
+            session.metadata().unwrap().label.as_deref(),
+            Some("renamed")
+        );
     }
 
     #[test]
@@ -2683,8 +3771,8 @@ mod tests {
         Vault::create(&path, b"pw", None).unwrap();
         let vault = Vault::open(&path).unwrap();
         let session = vault.unlock(b"pw").unwrap();
-        assert!(session.body().metadata.vault_id.starts_with("nqv_"));
-        assert_eq!(session.body().metadata.vault_id.len(), 4 + 32);
+        assert!(session.metadata().unwrap().vault_id.starts_with("nqv_"));
+        assert_eq!(session.metadata().unwrap().vault_id.len(), 4 + 32);
     }
 
     #[test]
@@ -2698,15 +3786,15 @@ mod tests {
         let id = session
             .generate_key(Algorithm::Ed25519, Purpose::Sign)
             .unwrap();
-        assert_eq!(session.key_count(), 1);
+        assert_eq!(session.key_count().unwrap(), 1);
 
-        let record = session.find_key(&id).unwrap();
+        let record = session.key_record(&id).unwrap().unwrap();
         assert_eq!(record.algorithm(), Algorithm::Ed25519);
         assert_eq!(record.purpose(), Purpose::Sign);
         assert_eq!(record.status(), KeyStatus::Generated);
         // Wrapped material is longer than the 32-byte plaintext because
         // it carries a nonce (12) and a tag (16).
-        assert_eq!(record.material.len(), 12 + 32 + 16);
+        assert_eq!(record.material_len, 12 + 32 + 16);
     }
 
     #[test]
@@ -2722,7 +3810,7 @@ mod tests {
             .generate_key(Algorithm::Ed25519, Purpose::Encrypt)
             .unwrap_err();
         assert!(matches!(err, VaultError::PurposeNotAllowed { .. }));
-        assert_eq!(session.key_count(), 0);
+        assert_eq!(session.key_count().unwrap(), 0);
     }
 
     #[test]
@@ -2743,8 +3831,8 @@ mod tests {
 
         let vault = Vault::open(&path).unwrap();
         let session = vault.unlock(b"pw").unwrap();
-        assert_eq!(session.key_count(), 1);
-        assert!(session.find_key(&id).is_some());
+        assert_eq!(session.key_count().unwrap(), 1);
+        assert!(session.key_record(&id).unwrap().is_some());
     }
 
     #[test]
@@ -2762,7 +3850,7 @@ mod tests {
             .generate_key(Algorithm::Ed25519, Purpose::Sign)
             .unwrap();
         assert_ne!(a, b);
-        assert_eq!(session.key_count(), 2);
+        assert_eq!(session.key_count().unwrap(), 2);
     }
 
     #[test]
@@ -2780,7 +3868,12 @@ mod tests {
             .generate_key(Algorithm::MlKem768, Purpose::KeyAgreement)
             .unwrap();
 
-        let ids: Vec<_> = session.list_keys().map(|r| r.key_id().clone()).collect();
+        let ids: Vec<_> = session
+            .key_records()
+            .unwrap()
+            .into_iter()
+            .map(|r| r.key_id().clone())
+            .collect();
         assert_eq!(ids.len(), 2);
     }
 
@@ -2806,7 +3899,7 @@ mod tests {
         assert_eq!(session.state(), VaultState::Sealed);
 
         // Reads still work.
-        assert_eq!(session.key_count(), 0);
+        assert_eq!(session.key_count().unwrap(), 0);
 
         // Writes are refused.
         let err = session
@@ -2830,7 +3923,7 @@ mod tests {
         session
             .generate_key(Algorithm::Ed25519, Purpose::Sign)
             .unwrap();
-        assert_eq!(session.key_count(), 1);
+        assert_eq!(session.key_count().unwrap(), 1);
     }
 
     #[test]
@@ -2882,7 +3975,10 @@ mod tests {
         session.unseal().unwrap();
         let record = session.find_key_mut(&id).unwrap().unwrap();
         record.metadata.status = KeyStatus::Active;
-        assert_eq!(session.find_key(&id).unwrap().status(), KeyStatus::Active);
+        assert_eq!(
+            session.key_record(&id).unwrap().unwrap().status(),
+            KeyStatus::Active
+        );
     }
 
     #[test]
@@ -2897,8 +3993,11 @@ mod tests {
             .filter_map(Result::ok)
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0], "test.nqv");
+        assert!(
+            entries
+                .iter()
+                .all(|e| e == "test.nqv" || e == "test.nqv.lock")
+        );
     }
 
     #[test]
@@ -2946,12 +4045,15 @@ mod tests {
             .generate_key(Algorithm::Ed25519, Purpose::Sign)
             .unwrap();
         assert_eq!(
-            session.find_key(&id).unwrap().status(),
+            session.key_record(&id).unwrap().unwrap().status(),
             KeyStatus::Generated
         );
 
         session.activate_key(&id).unwrap();
-        assert_eq!(session.find_key(&id).unwrap().status(), KeyStatus::Active);
+        assert_eq!(
+            session.key_record(&id).unwrap().unwrap().status(),
+            KeyStatus::Active
+        );
     }
 
     #[test]
@@ -2990,18 +4092,18 @@ mod tests {
         let mut session = vault.unlock(b"pw").unwrap();
 
         let old = make_active(&mut session);
-        let old_version = session.find_key(&old).unwrap().metadata.version;
+        let old_version = session.key_record(&old).unwrap().unwrap().metadata.version;
 
         let new = session.rotate_key(&old).unwrap();
         assert_ne!(old, new);
-        assert_eq!(session.key_count(), 2);
+        assert_eq!(session.key_count().unwrap(), 2);
 
         // Original retired.
-        let old_rec = session.find_key(&old).unwrap();
+        let old_rec = session.key_record(&old).unwrap().unwrap();
         assert_eq!(old_rec.status(), KeyStatus::Retired);
 
         // Replacement carries parent and bumped version.
-        let new_rec = session.find_key(&new).unwrap();
+        let new_rec = session.key_record(&new).unwrap().unwrap();
         assert_eq!(new_rec.metadata.parent_key_id.as_ref(), Some(&old));
         assert_eq!(new_rec.metadata.version, old_version + 1);
         assert_eq!(new_rec.algorithm(), Algorithm::Ed25519);
@@ -3034,7 +4136,10 @@ mod tests {
 
         let id = make_active(&mut session);
         session.revoke_key(&id, RevokeReason::Compromised).unwrap();
-        assert_eq!(session.find_key(&id).unwrap().status(), KeyStatus::Revoked);
+        assert_eq!(
+            session.key_record(&id).unwrap().unwrap().status(),
+            KeyStatus::Revoked
+        );
     }
 
     #[test]
@@ -3064,17 +4169,17 @@ mod tests {
         let mut session = vault.unlock(b"pw").unwrap();
 
         let id = make_active(&mut session);
-        let material_len_before = session.find_key(&id).unwrap().material.len();
+        let material_len_before = session.key_record(&id).unwrap().unwrap().material_len;
         assert!(material_len_before > 0);
 
         session
             .destroy_key(&id, DestructionConfirmation::Explicit)
             .unwrap();
 
-        let record = session.find_key(&id).unwrap();
+        let record = session.key_record(&id).unwrap().unwrap();
         assert_eq!(record.status(), KeyStatus::Destroyed);
-        assert_eq!(record.material.len(), 0);
-        assert!(record.material.is_empty());
+        assert_eq!(record.material_len, 0);
+        assert!(record.material_len == 0);
     }
 
     #[test]
@@ -3109,7 +4214,7 @@ mod tests {
         let vault = Vault::open(&path).unwrap();
         let mut session = vault.unlock(b"pw").unwrap();
         let id = make_active(&mut session);
-        let len_before = session.find_key(&id).unwrap().material.len();
+        let len_before = session.key_record(&id).unwrap().unwrap().material_len;
         assert!(len_before > 0);
 
         let missing: KeyId = "nqk_ed25519_00000000000000000000000000000000"
@@ -3120,8 +4225,14 @@ mod tests {
                 .destroy_key(&missing, DestructionConfirmation::Explicit)
                 .is_err()
         );
-        assert_eq!(session.find_key(&id).unwrap().material.len(), len_before);
-        assert_eq!(session.find_key(&id).unwrap().status(), KeyStatus::Active);
+        assert_eq!(
+            session.key_record(&id).unwrap().unwrap().material_len,
+            len_before
+        );
+        assert_eq!(
+            session.key_record(&id).unwrap().unwrap().status(),
+            KeyStatus::Active
+        );
     }
 
     #[test]
@@ -3144,15 +4255,15 @@ mod tests {
             session
                 .destroy_key(&id, DestructionConfirmation::Explicit)
                 .unwrap();
-            assert!(session.find_key(&id).unwrap().material.is_empty());
+            assert!(session.key_record(&id).unwrap().unwrap().material_len == 0);
             drop(session);
         }
         {
             let vault = Vault::open(&path).unwrap();
             let session = vault.unlock(b"pw").unwrap();
-            let record = session.find_key(&id).unwrap();
+            let record = session.key_record(&id).unwrap().unwrap();
             assert_eq!(record.status(), KeyStatus::Active);
-            assert!(!record.material.is_empty());
+            assert!(!record.material_len == 0);
         }
 
         // Destroy and lock: destruction is now durable.
@@ -3166,9 +4277,9 @@ mod tests {
         }
         let vault = Vault::open(&path).unwrap();
         let session = vault.unlock(b"pw").unwrap();
-        let record = session.find_key(&id).unwrap();
+        let record = session.key_record(&id).unwrap().unwrap();
         assert_eq!(record.status(), KeyStatus::Destroyed);
-        assert!(record.material.is_empty());
+        assert!(record.material_len == 0);
     }
 
     #[test]
@@ -3261,11 +4372,11 @@ mod tests {
         let vault = Vault::open(&path).unwrap();
         let session = vault.unlock(b"pw").unwrap();
         assert_eq!(
-            session.find_key(&active_id).unwrap().status(),
+            session.key_record(&active_id).unwrap().unwrap().status(),
             KeyStatus::Active
         );
         assert_eq!(
-            session.find_key(&destroyed_id).unwrap().status(),
+            session.key_record(&destroyed_id).unwrap().unwrap().status(),
             KeyStatus::Destroyed
         );
     }
@@ -3449,16 +4560,16 @@ mod tests {
         let mut session = vault.unlock(b"pw").unwrap();
 
         let id = session.create_identity(Some("alice".to_string())).unwrap();
-        assert_eq!(session.identity_count(), 1);
-        assert_eq!(session.key_count(), 2);
+        assert_eq!(session.identity_count().unwrap(), 1);
+        assert_eq!(session.key_count().unwrap(), 2);
 
-        let identity = session.find_identity(&id).unwrap();
+        let identity = session.identity_record(&id).unwrap().unwrap();
         assert_eq!(identity.metadata.label.as_deref(), Some("alice"));
         assert_eq!(identity.metadata.status, IdentityStatus::Active);
         assert_eq!(identity.metadata.version, 1);
 
         // The signing key exists, is Active, and is Ed25519/Sign.
-        let key = session.find_key(&identity.signing_key).unwrap();
+        let key = session.key_record(&identity.signing_key).unwrap().unwrap();
         assert_eq!(key.algorithm(), Algorithm::Ed25519);
         assert_eq!(key.purpose(), Purpose::Sign);
         assert_eq!(key.status(), KeyStatus::Active);
@@ -3473,7 +4584,7 @@ mod tests {
         let mut session = vault.unlock(b"pw").unwrap();
 
         let id = session.create_identity(None).unwrap();
-        let identity = session.find_identity(&id).unwrap();
+        let identity = session.identity_record(&id).unwrap().unwrap();
         assert!(identity.metadata.label.is_none());
     }
 
@@ -3488,8 +4599,8 @@ mod tests {
         let a = session.create_identity(None).unwrap();
         let b = session.create_identity(None).unwrap();
         assert_ne!(a, b);
-        assert_eq!(session.identity_count(), 2);
-        assert_eq!(session.key_count(), 4);
+        assert_eq!(session.identity_count().unwrap(), 2);
+        assert_eq!(session.key_count().unwrap(), 4);
     }
 
     #[test]
@@ -3504,7 +4615,12 @@ mod tests {
         session.create_identity(None).unwrap();
         session.create_identity(None).unwrap();
 
-        let ids: Vec<_> = session.list_identities().map(|i| i.id.clone()).collect();
+        let ids: Vec<_> = session
+            .identity_records()
+            .unwrap()
+            .into_iter()
+            .map(|i| i.id.clone())
+            .collect();
         assert_eq!(ids.len(), 3);
     }
 
@@ -3539,8 +4655,8 @@ mod tests {
 
         let vault = Vault::open(&path).unwrap();
         let session = vault.unlock(b"pw").unwrap();
-        assert_eq!(session.identity_count(), 1);
-        let identity = session.find_identity(&id).unwrap();
+        assert_eq!(session.identity_count().unwrap(), 1);
+        let identity = session.identity_record(&id).unwrap().unwrap();
         assert_eq!(identity.metadata.label.as_deref(), Some("persistent"));
     }
 
@@ -3563,7 +4679,8 @@ mod tests {
         identity.metadata.label = Some("updated".to_string());
         assert_eq!(
             session
-                .find_identity(&id)
+                .identity_record(&id)
+                .unwrap()
                 .unwrap()
                 .metadata
                 .label
@@ -3732,8 +4849,8 @@ mod tests {
         let mut session = vault.unlock(b"pw").unwrap();
 
         let id = session.create_identity(None).unwrap();
-        let identity = session.find_identity(&id).unwrap();
-        let record = session.find_key(&identity.signing_key).unwrap();
+        let identity = session.identity_record(&id).unwrap().unwrap();
+        let record = session.key_record(&identity.signing_key).unwrap().unwrap();
         let pk = record
             .public_key_bytes()
             .expect("Ed25519 has a public half");
@@ -3751,7 +4868,7 @@ mod tests {
         let key_id = session
             .generate_key(Algorithm::Aes256Gcm, Purpose::Encrypt)
             .unwrap();
-        let record = session.find_key(&key_id).unwrap();
+        let record = session.key_record(&key_id).unwrap().unwrap();
         assert!(record.public_key_bytes().is_none());
     }
 
@@ -3768,24 +4885,34 @@ mod tests {
         let mut session = vault.unlock(b"pw").unwrap();
 
         let id = session.create_identity(None).unwrap();
-        let old_key = session.find_identity(&id).unwrap().signing_key.clone();
-        let old_version = session.find_identity(&id).unwrap().metadata.version;
+        let old_key = session
+            .identity_record(&id)
+            .unwrap()
+            .unwrap()
+            .signing_key
+            .clone();
+        let old_version = session
+            .identity_record(&id)
+            .unwrap()
+            .unwrap()
+            .metadata
+            .version;
 
         let new_key = session.rotate_identity_key(&id).unwrap();
 
         assert_ne!(old_key, new_key);
-        let identity = session.find_identity(&id).unwrap();
+        let identity = session.identity_record(&id).unwrap().unwrap();
         assert_eq!(identity.signing_key, new_key);
         assert_eq!(identity.metadata.version, old_version + 1);
         assert_eq!(identity.metadata.status, IdentityStatus::Active);
 
         // Old key retired, new key active.
         assert_eq!(
-            session.find_key(&old_key).unwrap().status(),
+            session.key_record(&old_key).unwrap().unwrap().status(),
             KeyStatus::Retired
         );
         assert_eq!(
-            session.find_key(&new_key).unwrap().status(),
+            session.key_record(&new_key).unwrap().unwrap().status(),
             KeyStatus::Active
         );
     }
@@ -3802,8 +4929,8 @@ mod tests {
         session.rotate_identity_key(&id).unwrap();
 
         // The identity is still discoverable under the same id.
-        assert!(session.find_identity(&id).is_some());
-        assert_eq!(session.identity_count(), 1);
+        assert!(session.identity_record(&id).unwrap().is_some());
+        assert_eq!(session.identity_count().unwrap(), 1);
     }
 
     #[test]
@@ -3840,9 +4967,15 @@ mod tests {
         let old_sig = session.identity_sign(&id, msg).unwrap();
 
         // Capture the old key id and its public half for later.
-        let old_signing_key = session.find_identity(&id).unwrap().signing_key.clone();
+        let old_signing_key = session
+            .identity_record(&id)
+            .unwrap()
+            .unwrap()
+            .signing_key
+            .clone();
         let old_pk = session
-            .find_key(&old_signing_key)
+            .key_record(&old_signing_key)
+            .unwrap()
             .unwrap()
             .public_key_bytes()
             .unwrap()
@@ -3851,7 +4984,7 @@ mod tests {
         session.rotate_identity_key(&id).unwrap();
 
         // The old key is Retired but its public half survives.
-        let record = session.find_key(&old_signing_key).unwrap();
+        let record = session.key_record(&old_signing_key).unwrap().unwrap();
         assert_eq!(record.status(), KeyStatus::Retired);
         assert_eq!(record.public_key_bytes().unwrap(), old_pk.as_slice());
 
@@ -3917,18 +5050,42 @@ mod tests {
         let mut session = vault.unlock(b"pw").unwrap();
 
         let id = session.create_identity(None).unwrap();
-        assert_eq!(session.find_identity(&id).unwrap().metadata.version, 1);
+        assert_eq!(
+            session
+                .identity_record(&id)
+                .unwrap()
+                .unwrap()
+                .metadata
+                .version,
+            1
+        );
 
         session.rotate_identity_key(&id).unwrap();
-        assert_eq!(session.find_identity(&id).unwrap().metadata.version, 2);
+        assert_eq!(
+            session
+                .identity_record(&id)
+                .unwrap()
+                .unwrap()
+                .metadata
+                .version,
+            2
+        );
 
         session.rotate_identity_key(&id).unwrap();
-        assert_eq!(session.find_identity(&id).unwrap().metadata.version, 3);
+        assert_eq!(
+            session
+                .identity_record(&id)
+                .unwrap()
+                .unwrap()
+                .metadata
+                .version,
+            3
+        );
 
         // Every rotation adds replacement identity and credential keys;
         // historical keys remain for credential verification.
-        assert_eq!(session.key_count(), 6);
-        assert_eq!(session.identity_count(), 1);
+        assert_eq!(session.key_count().unwrap(), 6);
+        assert_eq!(session.identity_count().unwrap(), 1);
     }
 
     // =========================================================================
@@ -3948,7 +5105,7 @@ mod tests {
             .revoke_identity(&id, RevokeReason::Compromised)
             .unwrap();
 
-        let identity = session.find_identity(&id).unwrap();
+        let identity = session.identity_record(&id).unwrap().unwrap();
         assert_eq!(identity.metadata.status, IdentityStatus::Revoked);
         assert!(identity.metadata.revoked_at.is_some());
         assert!(matches!(
@@ -4084,7 +5241,7 @@ mod tests {
 
         let vault = Vault::open(&path).unwrap();
         let session = vault.unlock(b"pw").unwrap();
-        let identity = session.find_identity(&id).unwrap();
+        let identity = session.identity_record(&id).unwrap().unwrap();
         assert!(identity.is_revoked());
         assert!(matches!(
             identity.metadata.revocation_reason,
@@ -4101,7 +5258,12 @@ mod tests {
         let mut session = vault.unlock(b"pw").unwrap();
 
         let id = session.create_identity(None).unwrap();
-        let signing_key = session.find_identity(&id).unwrap().signing_key.clone();
+        let signing_key = session
+            .identity_record(&id)
+            .unwrap()
+            .unwrap()
+            .signing_key
+            .clone();
 
         session
             .revoke_identity(&id, RevokeReason::Compromised)
@@ -4109,7 +5271,7 @@ mod tests {
 
         // The signing key status is unchanged.
         assert_eq!(
-            session.find_key(&signing_key).unwrap().status(),
+            session.key_record(&signing_key).unwrap().unwrap().status(),
             KeyStatus::Active
         );
     }
@@ -4331,13 +5493,15 @@ mod tests {
         // Rotate the issuer's signing key. The credential remains bound to
         // the historical key that actually signed it.
         let old_credential_key = session
-            .find_identity(&issuer)
+            .identity_record(&issuer)
+            .unwrap()
             .unwrap()
             .credential_signing_key
             .clone()
             .unwrap();
         let old_pk = session
-            .find_key(&old_credential_key)
+            .key_record(&old_credential_key)
+            .unwrap()
             .unwrap()
             .public_key_bytes()
             .unwrap()
@@ -4412,7 +5576,8 @@ mod tests {
         let issuer = session.create_identity(None).unwrap();
         let subject = session.create_identity(None).unwrap();
         let credential_key = session
-            .find_identity(&issuer)
+            .identity_record(&issuer)
+            .unwrap()
             .unwrap()
             .credential_signing_key
             .clone()
@@ -4461,7 +5626,7 @@ mod tests {
         Vault::create(&path, b"pw", None).unwrap();
         let vault = Vault::open(&path).unwrap();
         let session = vault.unlock(b"pw").unwrap();
-        assert!(!session.has_audit());
+        assert!(!session.has_audit().unwrap());
     }
 
     #[test]
@@ -4475,9 +5640,9 @@ mod tests {
         let vault = Vault::open(&path).unwrap();
         let mut session = vault.unlock(b"pw").unwrap();
 
-        assert!(!session.has_audit());
+        assert!(!session.has_audit().unwrap());
         session.enable_audit(&audit_dir).unwrap();
-        assert!(session.has_audit());
+        assert!(session.has_audit().unwrap());
         assert!(audit_dir.join("audit-00001.nqa").exists());
     }
 
@@ -4533,7 +5698,7 @@ mod tests {
             .unwrap();
 
         session.verify_audit().unwrap();
-        assert_eq!(session.audit_events().unwrap().len(), 3);
+        assert_eq!(session.audit_events().unwrap().unwrap().len(), 3);
     }
 
     #[test]
@@ -4550,24 +5715,31 @@ mod tests {
             .generate_key(Algorithm::Ed25519, Purpose::Sign)
             .unwrap();
         session.activate_key(&key_id).unwrap();
-        let before = session.audit_events().unwrap().last().unwrap().hash.clone();
+        let before = session
+            .audit_events()
+            .unwrap()
+            .unwrap()
+            .last()
+            .unwrap()
+            .hash
+            .clone();
 
         session.rotate_audit_key().unwrap();
         session.verify_audit().unwrap();
-        assert_eq!(session.body().audit_key_epochs.len(), 2);
-        assert!(session.body().audit_current_epoch.is_some());
+        assert_eq!(session.body.audit_key_epochs.len(), 2);
+        assert!(session.body.audit_current_epoch.is_some());
         let vault = session.lock().unwrap();
 
         let reopened = vault.unlock(b"pw").unwrap();
         reopened.verify_audit().unwrap();
-        let events = reopened.audit_events().unwrap();
+        let events = reopened.audit_events().unwrap().unwrap();
         assert!(
             events
                 .iter()
                 .any(|event| event.event_type == EventType::KeyRotated)
         );
         assert_eq!(events.len(), 4); // rotation, lock, session end, and unlock
-        let log = open_audit_log(&audit_dir, reopened.body(), reopened.kek.as_ref()).unwrap();
+        let log = open_audit_log(&audit_dir, &reopened.body, reopened.kek.as_ref()).unwrap();
         assert!(log.contains_event_hash(&before));
     }
 
@@ -4589,7 +5761,7 @@ mod tests {
         // create_identity plus its Ed25519 and ML-DSA-65 credential keys
         // produce five events; identity_sign adds the sixth.
         session.verify_audit().unwrap();
-        assert_eq!(session.audit_events().unwrap().len(), 6);
+        assert_eq!(session.audit_events().unwrap().unwrap().len(), 6);
     }
 
     #[test]
@@ -4616,7 +5788,9 @@ mod tests {
         assert!(
             reopened
                 .list_keys()
-                .any(|record| record.key_id() == &key_id)
+                .unwrap()
+                .iter()
+                .any(|record| record.key_id == key_id)
         );
     }
 
@@ -4665,7 +5839,7 @@ mod tests {
         Vault::create(&path, b"pw", None).unwrap();
         let vault = Vault::open(&path).unwrap();
         let session = vault.unlock(b"pw").unwrap();
-        assert!(session.policies().is_none());
+        assert!(session.policies().unwrap().is_none());
     }
 
     #[test]
@@ -4684,8 +5858,8 @@ mod tests {
         );
         session.set_policies(set).unwrap();
 
-        assert!(session.policies().is_some());
-        assert_eq!(session.policies().unwrap().len(), 1);
+        assert!(session.policies().unwrap().is_some());
+        assert_eq!(session.policies().unwrap().unwrap().len(), 1);
     }
 
     #[test]
@@ -4698,10 +5872,10 @@ mod tests {
 
         let set = crate::policy::PolicySet::new();
         session.set_policies(set).unwrap();
-        assert!(session.policies().is_some());
+        assert!(session.policies().unwrap().is_some());
 
         session.clear_policies().unwrap();
-        assert!(session.policies().is_none());
+        assert!(session.policies().unwrap().is_none());
     }
 
     #[test]
@@ -4739,7 +5913,7 @@ mod tests {
 
         let vault = Vault::open(&path).unwrap();
         let session = vault.unlock(b"pw").unwrap();
-        assert_eq!(session.policies().unwrap().len(), 1);
+        assert_eq!(session.policies().unwrap().unwrap().len(), 1);
     }
 
     #[test]
@@ -4753,9 +5927,9 @@ mod tests {
         let mut session = vault.unlock(b"pw").unwrap();
         session.enable_audit(&audit_dir).unwrap();
         session.remove_audit_dir().unwrap();
-        assert!(!session.has_audit());
+        assert!(!session.has_audit().unwrap());
         session.enable_audit(&audit_dir).unwrap();
-        let events = session.audit_events().unwrap();
+        let events = session.audit_events().unwrap().unwrap();
         assert!(
             events
                 .iter()
@@ -4779,7 +5953,7 @@ mod tests {
         session.set_policies(set).unwrap();
 
         session.verify_audit().unwrap();
-        assert_eq!(session.audit_events().unwrap().len(), 1);
+        assert_eq!(session.audit_events().unwrap().unwrap().len(), 1);
     }
 
     #[test]
@@ -4796,14 +5970,14 @@ mod tests {
             session.lock().unwrap();
         }
 
-        // Still exactly one file.
+        // Vault plus stable lock sidecar; no temp files.
         let count = fs::read_dir(dir.path()).unwrap().count();
-        assert_eq!(count, 1);
+        assert_eq!(count, 2);
 
         // And the latest label persisted.
         let vault = Vault::open(&path).unwrap();
         let session = vault.unlock(b"pw").unwrap();
-        assert_eq!(session.body().metadata.label.as_deref(), Some("run-2"));
+        assert_eq!(session.metadata().unwrap().label.as_deref(), Some("run-2"));
     }
     #[test]
     fn new_parameter_sets_generate_with_canonical_lengths() {
@@ -4818,9 +5992,9 @@ mod tests {
             (Algorithm::MlDsa87, Purpose::Sign, 2592, 32),
         ] {
             let id = session.generate_key(algorithm, purpose).unwrap();
-            let record = session.find_key(&id).unwrap();
+            let record = session.key_record(&id).unwrap().unwrap();
             assert_eq!(record.public_key_bytes().unwrap().len(), public_len);
-            assert_eq!(record.material.len(), 12 + secret_len + 16);
+            assert_eq!(record.material_len, 12 + secret_len + 16);
         }
     }
 
@@ -4855,7 +6029,14 @@ mod tests {
             session.set_policies(set).unwrap();
             let rng = OsRandomSource::new();
             let hardware_id = KeyId::generate(&rng, "ed25519").unwrap();
-            let mut hardware_metadata = session.list_keys().next().unwrap().metadata.clone();
+            let mut hardware_metadata = session
+                .key_records()
+                .unwrap()
+                .into_iter()
+                .next()
+                .unwrap()
+                .metadata
+                .clone();
             hardware_metadata.key_id = hardware_id;
             hardware_metadata.algorithm = Algorithm::Ed25519;
             hardware_metadata.purpose = Purpose::Sign;
@@ -4872,7 +6053,9 @@ mod tests {
             session.vault.header.version = 1;
             session.vault.header.cipher = None;
             snapshot = session
-                .list_keys()
+                .body
+                .keys
+                .iter()
                 .map(|r| {
                     (
                         r.key_id().clone(),
@@ -4897,10 +6080,10 @@ mod tests {
             .unwrap();
         assert!(report.changed);
         assert_eq!(session.vault.header().version, 2);
-        let events = session.audit_events().unwrap();
+        let events = session.audit_events().unwrap().unwrap();
         assert!(events.iter().any(|e| {
             e.event_type == EventType::MigrationPerformed
-                && e.context == b"aes256gcm->chacha20poly1305"
+                && e.context.starts_with(b"commit=durable;pending_op:")
         }));
         session.lock().unwrap();
 
@@ -4908,7 +6091,9 @@ mod tests {
         assert_eq!(vault.cipher(), VaultCipher::ChaCha20Poly1305);
         let mut session = vault.unlock(b"pw").unwrap();
         let after = session
-            .list_keys()
+            .body
+            .keys
+            .iter()
             .map(|r| {
                 (
                     r.key_id().clone(),
@@ -4921,9 +6106,12 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert_eq!(after, snapshot);
-        assert!(session.find_identity(&identity_id).is_some());
-        assert_eq!(session.policies().unwrap().len(), 1);
-        assert_eq!(session.body().metadata.label.as_deref(), Some("migration"));
+        assert!(session.identity_record(&identity_id).unwrap().is_some());
+        assert_eq!(session.policies().unwrap().unwrap().len(), 1);
+        assert_eq!(
+            session.metadata().unwrap().label.as_deref(),
+            Some("migration")
+        );
         // Same-cipher v2 request is a no-op; reverse migration works.
         assert!(
             !session
@@ -4973,7 +6161,7 @@ mod tests {
                 .is_err()
         );
         assert_eq!(fs::read(&path).unwrap(), original);
-        assert_eq!(session.cipher(), VaultCipher::Aes256Gcm);
+        assert_eq!(session.cipher().unwrap(), VaultCipher::Aes256Gcm);
     }
 
     #[test]
@@ -4992,5 +6180,455 @@ mod tests {
         bytes[last] ^= 1;
         fs::write(&path, bytes).unwrap();
         assert!(Vault::open(&path).unwrap().unlock(b"pw").is_err());
+    }
+    fn audit_vault(dir: &TempDir) -> (PathBuf, PathBuf) {
+        let path = temp_path(dir, "test.nqv");
+        let audit_dir = dir.path().join("audit");
+        fs::create_dir(&audit_dir).unwrap();
+        Vault::create(&path, b"pw", None).unwrap();
+        let vault = Vault::open(&path).unwrap();
+        let mut session = vault.unlock(b"pw").unwrap();
+        session.enable_audit(&audit_dir).unwrap();
+        session.lock().unwrap();
+        (path, audit_dir)
+    }
+
+    #[test]
+    fn sealed_matrix_summaries_and_denials() {
+        let dir = TempDir::new().unwrap();
+        let (path, _audit) = audit_vault(&dir);
+        let vault = Vault::open(&path).unwrap();
+        let mut session = vault.unlock(b"pw").unwrap();
+        let key_id = session
+            .generate_key(Algorithm::Ed25519, Purpose::Sign)
+            .unwrap();
+        session.activate_key(&key_id).unwrap();
+        let identity_id = session
+            .create_identity(Some("secret-label".into()))
+            .unwrap();
+        session.seal().unwrap();
+
+        assert_eq!(session.key_count().unwrap(), 3);
+        assert_eq!(session.identity_count().unwrap(), 1);
+        assert_eq!(session.list_keys().unwrap().len(), 3);
+        assert!(session.find_key(&key_id).unwrap().is_some());
+        assert!(session.find_identity(&identity_id).unwrap().is_some());
+        assert!(session.policies().unwrap().is_none());
+        session.verify_audit().unwrap();
+
+        assert!(matches!(
+            session.metadata(),
+            Err(VaultError::StateDenied { .. })
+        ));
+        assert!(matches!(
+            session.audit_events(),
+            Err(VaultError::StateDenied { .. })
+        ));
+        assert!(matches!(
+            session.key_record(&key_id),
+            Err(VaultError::StateDenied { .. })
+        ));
+        assert!(matches!(
+            session.identity_record(&identity_id),
+            Err(VaultError::StateDenied { .. })
+        ));
+        assert!(matches!(
+            session.encrypt(&key_id, b"plaintext", Vec::new()),
+            Err(VaultError::StateDenied { .. })
+        ));
+        let backup = dir.path().join("sealed.nqb");
+        assert!(crate::storage::backup::export(&session, &backup, b"backup").is_err());
+        assert!(!backup.exists());
+
+        session.unseal().unwrap();
+        assert!(session.metadata().is_ok());
+        assert!(session.audit_events().unwrap().is_some());
+    }
+
+    #[test]
+    fn vault_busy_mutation_event_is_deferred_not_lost() {
+        let dir = TempDir::new().unwrap();
+        let audit_dir = dir.path().join("audit");
+        fs::create_dir(&audit_dir).unwrap();
+        let path = temp_path(&dir, "test.nqv");
+        Vault::create(&path, b"pw", None).unwrap();
+        let vault = Vault::open(&path).unwrap();
+        let mut session = vault.unlock(b"pw").unwrap();
+        session.enable_audit(&audit_dir).unwrap();
+
+        // Hold the audit lock past the append deadline: the mutation
+        // applies in memory, its event queues, and lock must flush
+        // the queue before persisting the key.
+        let held = lock_exclusive(
+            &audit_lock_path(&audit_dir),
+            std::time::Duration::from_secs(1),
+        )
+        .unwrap()
+        .unwrap();
+        let err = session
+            .generate_key(Algorithm::Ed25519, Purpose::Sign)
+            .unwrap_err();
+        assert!(matches!(err, VaultError::VaultBusy { .. }));
+        drop(held);
+
+        let vault = session.lock().unwrap();
+        let session = vault.unlock(b"pw").unwrap();
+        assert_eq!(session.key_count().unwrap(), 1);
+        let events = session.audit_events().unwrap().unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|event| event.event_type == EventType::KeyCreated),
+            "deferred KeyCreated must be durable before the key is"
+        );
+        session.verify_audit().unwrap();
+    }
+
+    #[test]
+    fn verify_credential_works_sealed_without_appending() {
+        let dir = TempDir::new().unwrap();
+        let audit_dir = dir.path().join("audit");
+        fs::create_dir(&audit_dir).unwrap();
+        let path = temp_path(&dir, "test.nqv");
+        Vault::create(&path, b"pw", None).unwrap();
+        let vault = Vault::open(&path).unwrap();
+        let mut session = vault.unlock(b"pw").unwrap();
+        session.enable_audit(&audit_dir).unwrap();
+        let issuer = session.create_identity(None).unwrap();
+        let subject = session.create_identity(None).unwrap();
+        let credential = session
+            .issue_credential(&issuer, subject, b"role=user".to_vec(), None)
+            .unwrap();
+        session.seal().unwrap();
+        assert!(session.verify_credential(&credential).is_ok());
+        session.unseal().unwrap();
+        let events = session.audit_events().unwrap().unwrap();
+        assert!(
+            !events
+                .iter()
+                .any(|event| event.event_type == EventType::CredentialVerified),
+            "sealed verification must not append"
+        );
+    }
+
+    #[test]
+    fn compromised_matrix_tombstone_and_create_refusal() {
+        let dir = TempDir::new().unwrap();
+        let path = temp_path(&dir, "test.nqv");
+        Vault::create(&path, b"pw", None).unwrap();
+        let vault = Vault::open(&path).unwrap();
+        let mut session = vault.unlock(b"pw").unwrap();
+        let key_id = session
+            .generate_key(Algorithm::Ed25519, Purpose::Sign)
+            .unwrap();
+        session.mark_compromised().unwrap();
+        assert_eq!(session.state(), VaultState::Compromised);
+        assert!(matches!(
+            session.list_keys(),
+            Err(VaultError::StateDenied { .. })
+        ));
+        assert!(matches!(
+            session.find_key(&key_id),
+            Err(VaultError::StateDenied { .. })
+        ));
+        assert!(matches!(
+            session.key_count(),
+            Err(VaultError::StateDenied { .. })
+        ));
+        assert!(matches!(
+            session.metadata(),
+            Err(VaultError::StateDenied { .. })
+        ));
+        assert!(matches!(
+            session.cipher(),
+            Err(VaultError::StateDenied { .. })
+        ));
+        assert!(matches!(
+            session.vault(),
+            Err(VaultError::StateDenied { .. })
+        ));
+        assert!(matches!(Vault::open(&path), Err(VaultError::Compromised)));
+        assert!(matches!(
+            Vault::create(&path, b"pw", None),
+            Err(VaultError::Compromised)
+        ));
+        let quarantined = session.lock().unwrap();
+        assert!(matches!(
+            quarantined.unlock(b"pw"),
+            Err(VaultError::Compromised)
+        ));
+    }
+
+    #[test]
+    fn close_discard_with_audit_failed_discards_unpersisted_body() {
+        let dir = TempDir::new().unwrap();
+        let (path, _audit) = audit_vault(&dir);
+        let before = fs::read(&path).unwrap();
+        let vault = Vault::open(&path).unwrap();
+        let mut session = vault.unlock(b"pw").unwrap();
+        session
+            .generate_key(Algorithm::Ed25519, Purpose::Sign)
+            .unwrap();
+        session.audit_failed.set(true);
+        session.seal().unwrap();
+        assert!(session.unseal().is_err());
+        let vault = session.close_discard().unwrap();
+        assert_eq!(fs::read(&path).unwrap(), before);
+        let reopened = vault.unlock(b"pw").unwrap();
+        assert_eq!(reopened.key_count().unwrap(), 0);
+        reopened.verify_audit().unwrap();
+    }
+
+    #[test]
+    fn session_ended_failure_after_persist_still_locks_and_reopens() {
+        let dir = TempDir::new().unwrap();
+        let (path, _audit) = audit_vault(&dir);
+        let vault = Vault::open(&path).unwrap();
+        let mut session = vault.unlock(b"pw").unwrap();
+        session
+            .generate_key(Algorithm::Ed25519, Purpose::Sign)
+            .unwrap();
+        test_hooks::set_fail_session_ended(true);
+        let vault = session.lock().unwrap();
+        let reopened = vault.unlock(b"pw").unwrap();
+        assert_eq!(reopened.key_count().unwrap(), 1);
+        reopened.verify_audit().unwrap();
+    }
+
+    #[test]
+    fn concurrent_generation_persist_aborts_without_lost_update() {
+        let dir = TempDir::new().unwrap();
+        let path = temp_path(&dir, "test.nqv");
+        Vault::create(&path, b"pw", None).unwrap();
+        let vault = Vault::open(&path).unwrap();
+        let mut first = vault.unlock(b"pw").unwrap();
+        let second_vault = Vault::open(&path).unwrap();
+        let mut second = second_vault.unlock(b"pw").unwrap();
+        first
+            .generate_key(Algorithm::Ed25519, Purpose::Sign)
+            .unwrap();
+        first.lock().unwrap();
+        second
+            .generate_key(Algorithm::Ed25519, Purpose::Sign)
+            .unwrap();
+        let failure = second.lock_recoverable().unwrap_err();
+        let (second, error) = failure.into_parts();
+        assert!(matches!(error, VaultError::ConcurrentModification));
+        second.close_discard().unwrap();
+        let reopened = Vault::open(&path).unwrap().unlock(b"pw").unwrap();
+        assert_eq!(reopened.key_count().unwrap(), 1);
+    }
+
+    #[test]
+    fn stale_audit_epoch_append_aborts_and_session_can_close() {
+        let dir = TempDir::new().unwrap();
+        let (path, _audit) = audit_vault(&dir);
+        let mut stale = Vault::open(&path).unwrap().unlock(b"pw").unwrap();
+        let mut rotator = Vault::open(&path).unwrap().unlock(b"pw").unwrap();
+        rotator.rotate_audit_key().unwrap();
+        rotator.lock().unwrap();
+
+        let error = stale
+            .generate_key(Algorithm::Ed25519, Purpose::Sign)
+            .unwrap_err();
+        assert!(matches!(error, VaultError::AuditEpochStale { .. }));
+        assert!(stale.audit_failed.get());
+        stale.seal().unwrap();
+        stale.close_discard().unwrap();
+
+        let reopened = Vault::open(&path).unwrap().unlock(b"pw").unwrap();
+        reopened.verify_audit().unwrap();
+    }
+
+    #[test]
+    fn pending_migration_audit_recovery_is_idempotent() {
+        let dir = TempDir::new().unwrap();
+        let (path, _audit) = audit_vault(&dir);
+        let vault = Vault::open(&path).unwrap();
+        let mut session = vault.unlock(b"pw").unwrap();
+        session.body.pending_audit_operation = Some(PendingAuditOperation {
+            op_id: [7u8; 16],
+            kind: PendingAuditOperationKind::MigrationPerformed,
+            from_cipher: "aes256gcm".into(),
+            to_cipher: "chacha20poly1305".into(),
+            initiated_at: Timestamp::now().unwrap(),
+        });
+        let guard = acquire_vault_lock(&path, "test_pending").unwrap();
+        session.persist_body_locked(&guard).unwrap();
+        drop(guard);
+        assert_eq!(
+            Vault::open(&path).unwrap().header().flags,
+            FLAG_PENDING_AUDIT_OPERATION
+        );
+        session.close_discard().unwrap();
+
+        let reopened = Vault::open(&path).unwrap().unlock(b"pw").unwrap();
+        assert_eq!(Vault::open(&path).unwrap().header().flags, 0);
+        let events = reopened.audit_events().unwrap().unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.event_type == EventType::MigrationPerformed)
+                .count(),
+            1
+        );
+        reopened.lock().unwrap();
+        let again = Vault::open(&path).unwrap().unlock(b"pw").unwrap();
+        let events = again.audit_events().unwrap().unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.event_type == EventType::MigrationPerformed)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn session_drop_wipes_body() {
+        let dir = TempDir::new().unwrap();
+        let path = temp_path(&dir, "test.nqv");
+        Vault::create(&path, b"pw", None).unwrap();
+        let session = Vault::open(&path).unwrap().unlock(b"pw").unwrap();
+        let before = super::super::body::body_wipe_calls();
+        drop(session);
+        assert!(super::super::body::body_wipe_calls() > before);
+    }
+
+    #[test]
+    fn m1m2m7_child_process_entry() {
+        let Ok(role) = std::env::var("NEXUSQ_M1_CHILD_ROLE") else {
+            return;
+        };
+        let path = PathBuf::from(std::env::var("NEXUSQ_M1_CHILD_VAULT").unwrap());
+        match role.as_str() {
+            "hold_lock" => {
+                let _guard = acquire_vault_lock(&path, "child_hold").unwrap();
+                fs::write(std::env::var("NEXUSQ_M1_CHILD_READY").unwrap(), "ready").unwrap();
+                loop {
+                    std::thread::sleep(std::time::Duration::from_secs(60));
+                }
+            }
+            "rotate" => {
+                let mut session = Vault::open(&path).unwrap().unlock(b"pw").unwrap();
+                session.rotate_audit_key().unwrap();
+            }
+            "migrate" => {
+                let mut session = Vault::open(&path).unwrap().unlock(b"pw").unwrap();
+                session
+                    .migrate_cipher(VaultCipher::ChaCha20Poly1305)
+                    .unwrap();
+            }
+            other => panic!("unknown child role {other}"),
+        }
+    }
+
+    fn spawn_m1_child(
+        role: &str,
+        path: &Path,
+        ready: &Path,
+        kill_at: Option<&str>,
+    ) -> std::process::Child {
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "vault::container::tests::m1m2m7_child_process_entry",
+                "--nocapture",
+            ])
+            .env("NEXUSQ_M1_CHILD_ROLE", role)
+            .env("NEXUSQ_M1_CHILD_VAULT", path)
+            .env("NEXUSQ_M1_CHILD_READY", ready)
+            .env("NEXUSQ_TEST_READY", ready)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        if let Some(point) = kill_at {
+            command.env("NEXUSQ_TEST_KILL_AT", point);
+        }
+        command.spawn().unwrap()
+    }
+
+    fn wait_ready(ready: &Path) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !ready.exists() {
+            assert!(std::time::Instant::now() < deadline, "child did not signal");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn multiprocess_killed_lock_holder_releases_sidecar() {
+        let dir = TempDir::new().unwrap();
+        let path = temp_path(&dir, "test.nqv");
+        Vault::create(&path, b"pw", None).unwrap();
+        let ready = dir.path().join("ready");
+        let mut child = spawn_m1_child("hold_lock", &path, &ready, None);
+        wait_ready(&ready);
+        assert!(
+            crate::storage::file_lock::lock_exclusive(
+                &vault_lock_path(&path),
+                std::time::Duration::from_millis(50)
+            )
+            .unwrap()
+            .is_none()
+        );
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(
+            crate::storage::file_lock::lock_exclusive(
+                &vault_lock_path(&path),
+                std::time::Duration::from_secs(2)
+            )
+            .unwrap()
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn multiprocess_rotate_crash_then_stale_append_and_recovery() {
+        let dir = TempDir::new().unwrap();
+        let (path, _audit) = audit_vault(&dir);
+        let mut stale = Vault::open(&path).unwrap().unlock(b"pw").unwrap();
+        let ready = dir.path().join("ready-rotate");
+        let mut child = spawn_m1_child("rotate", &path, &ready, Some("rotate_after_commit"));
+        wait_ready(&ready);
+        child.kill().unwrap();
+        child.wait().unwrap();
+
+        let error = stale
+            .generate_key(Algorithm::Ed25519, Purpose::Sign)
+            .unwrap_err();
+        assert!(matches!(error, VaultError::AuditEpochStale { .. }));
+        stale.close_discard().unwrap();
+
+        let mut reopened = Vault::open(&path).unwrap().unlock(b"pw").unwrap();
+        reopened.verify_audit().unwrap();
+        reopened
+            .generate_key(Algorithm::Ed25519, Purpose::Sign)
+            .unwrap();
+        reopened.lock().unwrap();
+    }
+
+    #[test]
+    fn multiprocess_migrate_crash_recovers_pending_exactly_once() {
+        let dir = TempDir::new().unwrap();
+        let (path, _audit) = audit_vault(&dir);
+        let ready = dir.path().join("ready-migrate");
+        let mut child = spawn_m1_child("migrate", &path, &ready, Some("migrate_after_commit"));
+        wait_ready(&ready);
+        child.kill().unwrap();
+        child.wait().unwrap();
+
+        let reopened = Vault::open(&path).unwrap().unlock(b"pw").unwrap();
+        assert_eq!(reopened.cipher().unwrap(), VaultCipher::ChaCha20Poly1305);
+        let events = reopened.audit_events().unwrap().unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.event_type == EventType::MigrationPerformed)
+                .count(),
+            1
+        );
+        reopened.verify_audit().unwrap();
     }
 }

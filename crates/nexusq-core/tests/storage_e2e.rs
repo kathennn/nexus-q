@@ -61,7 +61,7 @@ fn run_audited_session(
         .unwrap();
 
     session.verify_audit().unwrap();
-    let events = session.audit_events().unwrap();
+    let events = session.audit_events().unwrap().unwrap();
     session.lock().unwrap();
     (vault_path, events)
 }
@@ -169,16 +169,22 @@ fn backup_and_restore_preserves_the_vault_content() {
     // The restored vault opens with the NEW password.
     let restored = Vault::open(&restored_path).unwrap();
     let session = restored.unlock(b"new-vault-pass").unwrap();
-    assert!(session.audit_dir().is_none());
+    assert!(session.audit_dir().unwrap().is_none());
 
     // Same number of keys and identities as the original.
     let original = Vault::open(&vault_path).unwrap();
     let original_session = original.unlock(b"vault-pass").unwrap();
-    assert_eq!(session.key_count(), original_session.key_count());
-    assert_eq!(session.identity_count(), original_session.identity_count());
     assert_eq!(
-        session.body().metadata.vault_id,
-        original_session.body().metadata.vault_id
+        session.key_count().unwrap(),
+        original_session.key_count().unwrap()
+    );
+    assert_eq!(
+        session.identity_count().unwrap(),
+        original_session.identity_count().unwrap()
+    );
+    assert_eq!(
+        session.metadata().unwrap().vault_id,
+        original_session.metadata().unwrap().vault_id
     );
 }
 

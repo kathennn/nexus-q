@@ -195,6 +195,7 @@ pub fn export(
     backup_path: impl AsRef<Path>,
     backup_passphrase: &[u8],
 ) -> Result<(), BackupError> {
+    session.require_backup_export()?;
     let backup_path = backup_path.as_ref();
 
     let rng = OsRandomSource::new();
@@ -209,7 +210,12 @@ pub fn export(
     // Derive the backup KEK and build the header.
     let params = KdfParams::v1_default();
     let backup_kek = derive_backup_kek(backup_passphrase, &salt, &params)?;
-    let header = build_header(params, salt.to_vec(), backup_kek.as_ref(), session.cipher())?;
+    let header = build_header(
+        params,
+        salt.to_vec(),
+        backup_kek.as_ref(),
+        session.cipher()?,
+    )?;
 
     // Re-wrap key records under the backup KEK before serializing. This
     // makes the backup self-contained: import can safely re-wrap them
@@ -227,7 +233,26 @@ pub fn export(
         &body_bytes,
     )?;
 
-    write_backup_file(backup_path, &header_bytes, &nonce, &ciphertext)?;
+    // Stage beside the destination, audit, then publish: a failed
+    // audit append never delivers a backup and never destroys a
+    // pre-existing destination file.
+    let (staged, staged_file) = create_unique_temp_file(backup_path)?;
+    drop(staged_file);
+    let _ = fs::remove_file(&staged);
+    if let Err(error) = write_backup_file(&staged, &header_bytes, &nonce, &ciphertext) {
+        let _ = fs::remove_file(&staged);
+        return Err(error);
+    }
+    if let Err(error) = session.log_backup_exported() {
+        let _ = fs::remove_file(&staged);
+        return Err(error.into());
+    }
+    if let Err(error) = replace_file(&staged, backup_path) {
+        let _ = fs::remove_file(&staged);
+        return Err(BackupError::Io(error));
+    }
+    restrict_file_permissions(backup_path)?;
+    let _ = sync_parent_dir(backup_path)?;
     Ok(())
 }
 
@@ -240,6 +265,7 @@ pub fn export_controlled(
     control: &OperationControl,
     progress: &mut dyn FnMut(OperationProgress),
 ) -> Result<(), OperationError<BackupError>> {
+    session.require_backup_export().map_err(BackupError::from)?;
     control
         .check_cancelled()
         .map_err(OperationError::Cancelled)?;
@@ -256,7 +282,12 @@ pub fn export_controlled(
     control
         .check_cancelled()
         .map_err(OperationError::Cancelled)?;
-    let header = build_header(params, salt.to_vec(), backup_kek.as_ref(), session.cipher())?;
+    let header = build_header(
+        params,
+        salt.to_vec(),
+        backup_kek.as_ref(),
+        session.cipher().map_err(BackupError::from)?,
+    )?;
     let backup_body = session
         .clone_body_rewrapped(backup_kek.as_ref(), VaultCipher::Aes256Gcm)
         .map_err(BackupError::from)?;
@@ -285,7 +316,39 @@ pub fn export_controlled(
         0,
         total,
     ));
-    write_backup_file_controlled(backup_path, &header_bytes, &nonce, &ciphertext, control)?;
+    session.require_backup_export().map_err(BackupError::from)?;
+    if backup_path.exists() {
+        return Err(BackupError::Io(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "backup destination already exists",
+        ))
+        .into());
+    }
+    let (staged, staged_file) = create_unique_temp_file(backup_path)?;
+    drop(staged_file);
+    let _ = fs::remove_file(&staged);
+    if let Err(error) =
+        write_backup_file_controlled(&staged, &header_bytes, &nonce, &ciphertext, control)
+    {
+        let _ = fs::remove_file(&staged);
+        return Err(error);
+    }
+    if let Err(error) = control.check_cancelled() {
+        let _ = fs::remove_file(&staged);
+        return Err(OperationError::Cancelled(error));
+    }
+    if let Err(error) = session.log_backup_exported() {
+        let _ = fs::remove_file(&staged);
+        return Err(BackupError::from(error).into());
+    }
+    // Create-only publication.
+    if let Err(error) = fs::hard_link(&staged, backup_path) {
+        let _ = fs::remove_file(&staged);
+        return Err(BackupError::Io(error).into());
+    }
+    let _ = fs::remove_file(&staged);
+    restrict_file_permissions(backup_path)?;
+    let _ = sync_parent_dir(backup_path).map_err(BackupError::from)?;
     progress(OperationProgress::measured(
         OperationPhase::WritingOutput,
         total,
@@ -328,7 +391,7 @@ fn write_backup_file_controlled(
         published = true;
         fs::remove_file(&tmp).map_err(BackupError::from)?;
         restrict_file_permissions(path)?;
-        sync_parent_dir(path).map_err(BackupError::from)?;
+        let _ = sync_parent_dir(path).map_err(BackupError::from)?;
         Ok(())
     })();
     if result.is_err() {
@@ -616,7 +679,7 @@ fn write_backup_file(
         return Err(BackupError::Io(e));
     }
     restrict_file_permissions(path)?;
-    sync_parent_dir(path)?;
+    let _ = sync_parent_dir(path)?;
     Ok(())
 }
 
@@ -740,7 +803,7 @@ mod tests {
         // same content.
         let vault = Vault::open(&new_vault_path).unwrap();
         let session = vault.unlock(new_pw).unwrap();
-        assert_eq!(session.key_count(), 1);
+        assert_eq!(session.key_count().unwrap(), 1);
     }
 
     #[test]
@@ -818,7 +881,7 @@ mod tests {
             .unwrap()
             .unlock(b"new-vault-password")
             .unwrap();
-        assert_eq!(restored.key_count(), 1);
+        assert_eq!(restored.key_count().unwrap(), 1);
     }
 
     #[test]
@@ -985,13 +1048,13 @@ mod tests {
             let vault = Vault::open(&vault_path).unwrap();
             let session = vault.unlock(&vault_pw).unwrap();
             export(&session, &backup_path, b"pw").unwrap();
-            session.body().metadata.vault_id.clone()
+            session.metadata().unwrap().vault_id.clone()
         };
 
         import(&backup_path, b"pw", &new_vault_path, b"new").unwrap();
         let vault = Vault::open(&new_vault_path).unwrap();
         let session = vault.unlock(b"new").unwrap();
-        assert_eq!(session.body().metadata.vault_id, original_id);
+        assert_eq!(session.metadata().unwrap().vault_id, original_id);
     }
     #[test]
     fn chacha_vault_backup_restore_preserves_cipher_and_keys() {
@@ -1003,7 +1066,14 @@ mod tests {
         {
             let vault = Vault::open(&vault_path).unwrap();
             let mut session = vault.unlock(&vault_pw).unwrap();
-            key_id = session.list_keys().next().unwrap().key_id().clone();
+            key_id = session
+                .key_records()
+                .unwrap()
+                .into_iter()
+                .next()
+                .unwrap()
+                .key_id()
+                .clone();
             session
                 .migrate_cipher(VaultCipher::ChaCha20Poly1305)
                 .unwrap();
@@ -1019,7 +1089,7 @@ mod tests {
         .unwrap();
         assert_eq!(restored.cipher(), VaultCipher::ChaCha20Poly1305);
         let session = restored.unlock(b"new-vault-password").unwrap();
-        assert_eq!(session.key_count(), 1);
-        assert!(session.find_key(&key_id).is_some());
+        assert_eq!(session.key_count().unwrap(), 1);
+        assert!(session.key_record(&key_id).unwrap().is_some());
     }
 }

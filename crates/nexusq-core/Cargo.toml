@@ -48,6 +48,8 @@ ciborium = { workspace = true }
 getrandom = { workspace = true }
 crc32c = { workspace = true }
 hex = { workspace = true }
+[target.'cfg(any(unix, windows))'.dependencies]
+fs4 = { version = "1", default-features = false, features = ["sync"] }
 
 [dev-dependencies]
 nexusq-ml-dsa = { workspace = true }
