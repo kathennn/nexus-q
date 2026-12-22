@@ -35,15 +35,15 @@ There are two distinct artifacts; do not mix their version lines:
   verifies both against their respective sources, verifies the staging and
   runs `npm pack --dry-run`.
 
-- The committed package is the `--target web` build. CI also smoke-tests a
-  `--target bundler` build, but only the web package is committed. The npm
-  package targets browsers and web bundlers; Node.js is not declared as a
-  compatible runtime.
-- The Playground WASM workflow also produces a downloadable GitHub Actions
-  artifact bundle (see below); that bundle is not a GitHub Release asset and
-  is identified by commit, not by version alone. Do not hot-link the
-  Playground files as a stable CDN API; use the npm package or a verified
-  artifact bundle.
+- The committed package is the `--target web` build. The manually dispatched
+  Playground WASM workflow also smoke-tests a `--target bundler` build, but
+  only the web package is committed. The npm package targets browsers and
+  web bundlers; Node.js is not declared as a compatible runtime.
+- A manual dispatch of the Playground WASM workflow also produces a
+  downloadable GitHub Actions artifact bundle (see below); that bundle is
+  not a GitHub Release asset and is identified by commit, not by version
+  alone. Do not hot-link the Playground files as a stable CDN API; use the
+  npm package or a verified artifact bundle.
 
 ## Build from source
 
@@ -66,8 +66,8 @@ cargo install wasm-pack --version '=0.13.1' --locked
 
 For a bundler-oriented package, build the same crate with
 `wasm-pack build crates/nexusq-wasm --target bundler --release` using the
-same pinned tools. The bundler output is currently a CI smoke test, not a
-second committed distribution.
+same pinned tools. The bundler output is currently a smoke test in the
+manually dispatched workflow, not a second committed distribution.
 
 ## Web integration
 
@@ -155,7 +155,8 @@ plaintext do.
   glue copies, `Uint8Array` copies, and garbage collection can retain data
   beyond the lifetime of a Rust value.
 - The package has real-browser tests for Sealed v1 in headless Chrome (and
-  Firefox when available in CI), plus bundler and MIME/CSP smoke tests.
+  Firefox when available), plus bundler and MIME/CSP smoke tests, run by
+  the manually dispatched generation workflow.
   That is functional evidence, not an independent security audit, FIPS
   validation, or a cross-browser support guarantee.
 - Do not use this experimental package to protect production secrets until
@@ -188,11 +189,47 @@ the producer commit; removing only those generated fields from the committed
 copy would make it differ from a rebuild, so they are retained rather than
 hidden by normalization.
 
-The Playground WASM workflow rebuilds the package twice in GitHub Actions,
-requires byte-identical outputs, and fails if the rebuilt package, the
-committed package, the manifest, the input digest, or the package version do
-not match. Regenerate the package and manifest together whenever a relevant
-input changes; do not edit the committed package by hand.
+Generation and validation are deliberately separated:
+
+- **Automatic validation (pull requests and pushes to `main`):** the
+  `validate-committed` job runs
+  `wasm-provenance.py check --committed-only`, which validates the manifest
+  schema, workspace and package versions, pinned tools and build flags, the
+  `Cargo.lock` hash, every committed package file hash, and the
+  binary-input digest against the current sources — without compiling
+  anything. Because the digest covers the inputs that determine the
+  package, changing a relevant input without regenerating makes this check
+  fail with instructions for the manual procedure below. The `wasm32-check`
+  job additionally compiles the bridge for `wasm32-unknown-unknown`, and
+  the `npm-package` job assembles and verifies the npm staging package from
+  the committed package (dry-run only). None of these jobs rebuilds the
+  package.
+- **Manual generation (`workflow_dispatch` only):** the `generate` job
+  rebuilds the package twice with the pinned toolchain, requires
+  byte-identical outputs, uploads the rebuilt package as the
+  `nexusq-playground-wasm-rebuilt` artifact *before* the freshness check,
+  and then requires the rebuilt package, the committed package, the
+  manifest, the input digest, and the package version to match. It also
+  runs the native tests, headless-browser tests, and bundler and MIME/CSP
+  smoke tests. A freshness failure does not block generation or hide the
+  rebuilt artifact; the job summary prints the producer commit, workflow
+  run ID, and artifact ID needed to update the manifest, and the job still
+  fails at the end so a stale package is never silently accepted.
+
+To regenerate after changing a relevant input: dispatch the
+*NEXUS-Q Playground WASM* workflow on the branch, download the
+`nexusq-playground-wasm-rebuilt` artifact (14-day retention), copy its files
+into `site/playground/pkg/`, regenerate the manifest with
+`python3 scripts/wasm-provenance.py write --pkg site/playground/pkg --out site/playground/pkg/build-info.json --source-commit <producer commit> --source-run-id <run ID> --artifact-id <artifact ID>`
+using the values from the run summary, and commit the package and manifest
+together by hand. Actions never commits to a branch. Note that
+`producer.source_commit` is then the commit that produced the binaries,
+which is normally the parent of the commit that adds the regenerated
+package; the input digest is what binds the package to the current tree.
+For a pull request from a fork, a maintainer must mirror the head branch in
+this repository to dispatch generation. Regenerate the package and manifest
+together whenever a relevant input changes; do not edit the committed
+package by hand.
 
 ## Downloadable artifact bundle and verification
 
@@ -214,12 +251,14 @@ artifacts from different commits can carry the same version. Identify and
 verify the exact commit, archive hash, manifest, and attestation, and never
 present a bundle from one commit as the artifact of another.
 
-To obtain the final bundle for integrated code, open the Playground WASM
-workflow run for the desired `main` commit (or dispatch that workflow on
-`main`) and download its `nexusq-wasm-4.2.0-<full-source-commit>` artifact.
-Pull-request runs produce validation bundles for their checked-out merge
-commit; they are not `main` artifacts. Actions artifacts expire after the
-workflow's 90-day retention period. This bundle process itself creates no tag, GitHub
+Bundles are produced only by manual dispatch: pull-request and push runs
+validate the committed package but never generate a bundle, so there is no
+bundle per commit. To obtain the final bundle for integrated code, dispatch
+the Playground WASM workflow on `main` at the desired commit and download
+its `nexusq-wasm-4.2.0-<full-source-commit>` artifact. A dispatch from any
+other branch produces an unattested bundle for that branch's commit; it is
+not a `main` artifact. Actions artifacts expire after the workflow's 90-day
+retention period. This bundle process itself creates no tag, GitHub
 Release, npm package, or crates.io publication; the npm distribution above
 is published separately as `@nexusq/wasm`.
 
@@ -236,8 +275,10 @@ for file in nexusq-wasm-4.2.0-*.tar.gz artifact-manifest.json SHA256SUMS; do
 done
 ```
 
-Use `--source-ref refs/heads/main` only for a bundle produced from `main`;
-for a manually dispatched branch, use that exact branch ref. Then extract the
+Attestations exist only for bundles from a manual dispatch on `main`, so
+`--source-ref refs/heads/main` is the only attested case; a bundle from any
+other branch has no attestation to verify and must be identified by its
+commit and checksums alone. Then extract the
 archive and verify its internal checksums:
 
 ```sh
@@ -246,13 +287,16 @@ cd nexusq-wasm-4.2.0-<first-12-commit-characters>
 sha256sum --check --strict SHA256SUMS
 ```
 
-CI assembles the bundle only after the reproducible A/B build, committed
-package freshness/provenance check, native tests, browser tests, bundler
-smoke test, and MIME/CSP smoke test pass. It then verifies the manifest,
-external and internal checksum coverage, archive members, package hashes
-against `build-info.json`, and provenance fields; rejects a deliberately
-tampered copy; creates GitHub attestations for the archive, manifest, and
-external `SHA256SUMS`; and verifies those attestations with the signer
-workflow and source ref. Fork pull requests still run the integrity checks,
-but attestation creation and verification are skipped because the fork token
-cannot attest for this repository.
+The manual `artifacts` job assembles the bundle only after the manual
+`generate` job's reproducible A/B build, committed package
+freshness/provenance check, native tests, browser tests, bundler smoke test,
+and MIME/CSP smoke test pass. It then verifies the manifest, external and
+internal checksum coverage, archive members, package hashes against
+`build-info.json`, and provenance fields, and rejects a deliberately
+tampered copy. Attestation is a separate `attest` job that runs only for a
+manual dispatch on `refs/heads/main`: it is the only job granted
+`id-token: write` and `attestations: write`, creates GitHub attestations
+for the archive, manifest, and external `SHA256SUMS`, and verifies them
+with the signer workflow and source ref. A manual dispatch from any other
+branch — trusted or not — can generate and bundle, but its token never
+receives attestation permissions and no attestation is created.

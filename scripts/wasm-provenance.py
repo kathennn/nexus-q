@@ -3,9 +3,24 @@
 
 The manifest binds the committed package files to the exact relevant source
 inputs (by content digest), the lockfile, the pinned toolchain and the build
-flags. CI rebuilds the package twice, requires byte-identical outputs, and
-requires those outputs to match the committed package and manifest. A stale
-package, a stale manifest, or a non-reproducible build fails the check.
+flags.
+
+Two check modes exist:
+
+- ``check --committed-only`` (automatic on pull requests and pushes):
+  validates the manifest against the committed package and the current
+  source-input digest without rebuilding anything. A changed binary input
+  makes the digest mismatch, so a stale committed package fails here.
+- ``check --rebuilt <dir>`` (manual generation only, via workflow_dispatch):
+  additionally requires a freshly rebuilt package to be byte-identical to
+  the committed package.
+
+Generation is manual: when the committed-only check reports a stale package,
+dispatch the "NEXUS-Q Playground WASM" workflow on the branch, download the
+``nexusq-playground-wasm-rebuilt`` artifact, copy it into
+``site/playground/pkg/``, regenerate ``build-info.json`` with the ``write``
+subcommand using that run's producer commit, run ID and artifact ID, and
+commit the result by hand. Actions never commits to a branch.
 """
 
 import argparse
@@ -147,15 +162,35 @@ def locked_wasm_bindgen_version() -> str:
     return match.group(1)
 
 
+STALE_HINT = (
+    "the committed Playground WASM package is stale. Regenerate it manually: "
+    "dispatch the 'NEXUS-Q Playground WASM' workflow (workflow_dispatch) on "
+    "this branch, download the 'nexusq-playground-wasm-rebuilt' artifact, "
+    "copy its files into site/playground/pkg/, regenerate build-info.json "
+    "with: python3 scripts/wasm-provenance.py write --pkg site/playground/pkg "
+    "--out site/playground/pkg/build-info.json --source-commit <producer "
+    "commit> --source-run-id <run ID> --artifact-id <artifact ID> "
+    "(producer commit, run ID and artifact ID are printed in the manual "
+    "run's summary), then commit the package and manifest together. "
+    "Do not edit the committed package by hand."
+)
+
+
 def fail(message: str) -> None:
     print(f"wasm provenance check failed: {message}", file=sys.stderr)
+    raise SystemExit(1)
+
+
+def fail_stale(message: str) -> None:
+    print(f"wasm provenance check failed: {message}", file=sys.stderr)
+    print(STALE_HINT, file=sys.stderr)
     raise SystemExit(1)
 
 
 def check(args: argparse.Namespace) -> None:
     manifest = json.loads(Path(args.manifest).read_text(encoding="utf-8"))
     committed = Path(args.pkg)
-    rebuilt = Path(args.rebuilt)
+    rebuilt = Path(args.rebuilt) if args.rebuilt else None
 
     if manifest.get("schema") != 2:
         fail("unsupported manifest schema")
@@ -166,9 +201,9 @@ def check(args: argparse.Namespace) -> None:
     if manifest.get("verification_files_excluded_from_digest") != VERIFICATION_FILES:
         fail("manifest verification-file separation does not match the verifier")
     if manifest.get("binary_input_digest_sha256") != input_digest():
-        fail("binary inputs changed; regenerate package and manifest")
+        fail_stale("binary inputs changed; regenerate package and manifest")
     if manifest.get("cargo_lock_sha256") != sha256_file(ROOT / "Cargo.lock"):
-        fail("Cargo.lock changed; regenerate package and manifest")
+        fail_stale("Cargo.lock changed; regenerate package and manifest")
     if manifest.get("tools") != TOOLS:
         fail("manifest tools do not match the pinned toolchain")
     if locked_wasm_bindgen_version() != TOOLS["wasm_bindgen"]:
@@ -181,13 +216,18 @@ def check(args: argparse.Namespace) -> None:
         fail("package.json version does not match workspace version")
 
     committed_entries = package_entries(committed)
-    rebuilt_entries = package_entries(rebuilt)
     if manifest.get("files") != committed_entries:
-        fail("manifest file hashes do not match the committed package")
-    if rebuilt_entries != committed_entries:
-        fail("rebuilt package differs from the committed package (stale package)")
+        fail_stale("manifest file hashes do not match the committed package")
+    if rebuilt is not None and package_entries(rebuilt) != committed_entries:
+        fail_stale("rebuilt package differs from the committed package "
+                   "(stale package)")
 
-    print("wasm provenance check passed")
+    producer = manifest.get("producer") or {}
+    mode = "committed-only" if rebuilt is None else "rebuilt"
+    print(f"wasm provenance check passed ({mode})")
+    print(f"producer.source_commit={producer.get('source_commit')}")
+    print(f"producer.workflow_run_id={producer.get('workflow_run_id')}")
+    print(f"producer.artifact_id={producer.get('artifact_id')}")
     print(f"binary_input_digest_sha256={manifest['binary_input_digest_sha256']}")
     for name in PACKAGE_FILES:
         print(f"{committed_entries[name]['sha256']}  {name}")
@@ -206,7 +246,12 @@ def main() -> None:
 
     verify = sub.add_parser("check", help="verify committed package and manifest")
     verify.add_argument("--pkg", required=True)
-    verify.add_argument("--rebuilt", required=True)
+    mode = verify.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--rebuilt",
+                      help="freshly rebuilt package dir (manual generation)")
+    mode.add_argument("--committed-only", action="store_true",
+                      help="validate manifest and committed package against "
+                           "the current source inputs without rebuilding")
     verify.add_argument("--manifest", required=True)
 
     args = parser.parse_args()
@@ -216,6 +261,9 @@ def main() -> None:
         Path(args.out).write_text(json.dumps(manifest, indent=2) + "\n",
                                   encoding="utf-8")
         print(f"wrote {args.out}")
+        print(f"producer.source_commit={args.source_commit}")
+        print(f"producer.workflow_run_id={args.source_run_id}")
+        print(f"producer.artifact_id={args.artifact_id}")
     else:
         check(args)
 

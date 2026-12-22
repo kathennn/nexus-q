@@ -49,8 +49,47 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  wasm:
-    name: Build and verify browser WebAssembly package
+  validate-committed:
+    name: Validate committed WASM package and provenance (no rebuild)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      # Lightweight consistency/freshness gate for every PR and push: the
+      # manifest digest covers the binary inputs, so a stale committed
+      # package fails here without compiling anything. Generation is manual
+      # (workflow_dispatch, generate job); this job never rebuilds.
+      - name: Verify committed package manifest and input digest
+        run: |
+          python3 scripts/wasm-provenance.py check \
+            --pkg site/playground/pkg \
+            --committed-only \
+            --manifest site/playground/pkg/build-info.json
+      - name: Smoke-test WASM MIME type and declared CSP
+        run: python3 scripts/wasm-http-smoke.py
+
+  wasm32-check:
+    name: Check WASM bridge for wasm32 target
+    # The manual generate job runs this check too; avoid duplicating it there.
+    if: github.event_name != 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.88.0
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - name: Check WASM bridge
+        run: cargo check -p nexusq-wasm --target wasm32-unknown-unknown --locked
+
+  generate:
+    name: Generate and verify browser WebAssembly package (manual only)
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -95,13 +134,34 @@ jobs:
             "$bindgen" --version | grep -Fx 'wasm-bindgen 0.2.129'
           done
       - name: Upload rebuilt package for provenance regeneration
+        id: rebuilt
         uses: actions/upload-artifact@v7
         with:
           name: nexusq-playground-wasm-rebuilt
           path: ${{ runner.temp }}/pkg-a/
           if-no-files-found: error
           retention-days: 14
+      - name: Summarize producer identity for manual provenance update
+        run: |
+          {
+            echo "## Playground WASM producer identity"
+            echo "- Producer commit: \`$GITHUB_SHA\`"
+            echo "- Workflow run ID: \`$GITHUB_RUN_ID\`"
+            echo "- Rebuilt artifact ID: \`${{ steps.rebuilt.outputs.artifact-id }}\`"
+            echo "- Rebuilt artifact: \`nexusq-playground-wasm-rebuilt\` (retention: 14 days)"
+            echo
+            echo "If the committed package is stale, download that artifact, copy its"
+            echo "files into \`site/playground/pkg/\`, regenerate the manifest with"
+            echo "\`python3 scripts/wasm-provenance.py write --pkg site/playground/pkg --out site/playground/pkg/build-info.json --source-commit $GITHUB_SHA --source-run-id $GITHUB_RUN_ID --artifact-id ${{ steps.rebuilt.outputs.artifact-id }}\`,"
+            echo "and commit the package and manifest together by hand."
+            echo "Actions never commits to a branch."
+          } >> "$GITHUB_STEP_SUMMARY"
+      # Freshness failure must not block generation: the rebuilt artifact is
+      # already uploaded above and the remaining verification still runs.
+      # The final gate step below fails the job if this check failed.
       - name: Verify committed package freshness and provenance
+        id: freshness
+        continue-on-error: true
         run: |
           python3 scripts/wasm-provenance.py check \
             --pkg site/playground/pkg \
@@ -134,16 +194,23 @@ jobs:
           path: site/playground/pkg/
           if-no-files-found: error
           retention-days: 14
+      - name: Fail if the committed package was stale
+        if: steps.freshness.outcome == 'failure'
+        run: |
+          echo "Committed Playground WASM package is stale; the rebuilt" >&2
+          echo "artifact and producer identity are in this run's summary." >&2
+          echo "Update site/playground/pkg/ and build-info.json manually" >&2
+          echo "and commit them together; Actions does not commit for you." >&2
+          exit 1
 
   artifacts:
-    name: Assemble, attest and verify WASM artifact bundle
-    needs: wasm
+    name: Assemble and verify WASM artifact bundle (manual only)
+    if: github.event_name == 'workflow_dispatch'
+    needs: generate
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       contents: read
-      id-token: write
-      attestations: write
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
@@ -179,28 +246,6 @@ jobs:
             echo "Tampered bundle unexpectedly passed verification" >&2
             exit 1
           fi
-      - name: Attest WASM artifact bundle
-        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
-        with:
-          subject-path: |
-            ${{ runner.temp }}/wasm-dist/*.tar.gz
-            ${{ runner.temp }}/wasm-dist/artifact-manifest.json
-            ${{ runner.temp }}/wasm-dist/SHA256SUMS
-      - name: Verify GitHub artifact attestations
-        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          for file in "$RUNNER_TEMP"/wasm-dist/*; do
-            gh attestation verify "$file" \
-              --repo "$GITHUB_REPOSITORY" \
-              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/playground-wasm.yml" \
-              --source-ref "$GITHUB_REF"
-          done
-      - name: Note skipped attestation for fork pull request
-        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
-        run: echo "Attestation skipped for fork pull request; integrity checks still ran." >> "$GITHUB_STEP_SUMMARY"
       - name: Upload final WASM artifact bundle
         uses: actions/upload-artifact@v7
         with:
@@ -217,15 +262,53 @@ jobs:
             echo "- Source ref: \`$GITHUB_REF\`"
             echo "- Actions artifact: \`nexusq-wasm-4.2.0-$GITHUB_SHA\`"
             echo "- This is not a GitHub Release, tag, npm package, or crates.io publication."
+            echo "- Attestations are created only by the attest job, which runs"
+            echo "  exclusively for manual dispatches on refs/heads/main."
             echo
             echo '```text'
             cat "$RUNNER_TEMP/wasm-dist/SHA256SUMS"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
+  attest:
+    name: Attest WASM artifact bundle (manual dispatch on main only)
+    # Attestation credentials exist only in this job and only for the
+    # trusted main ref; a manual dispatch from any other branch can
+    # generate and bundle, but can never attest.
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    needs: artifacts
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: nexusq-wasm-4.2.0-${{ github.sha }}
+          path: ${{ runner.temp }}/wasm-dist
+      - name: Attest WASM artifact bundle
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            ${{ runner.temp }}/wasm-dist/*.tar.gz
+            ${{ runner.temp }}/wasm-dist/artifact-manifest.json
+            ${{ runner.temp }}/wasm-dist/SHA256SUMS
+      - name: Verify GitHub artifact attestations
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for file in "$RUNNER_TEMP"/wasm-dist/*; do
+            gh attestation verify "$file" \
+              --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/playground-wasm.yml" \
+              --source-ref "$GITHUB_REF"
+          done
+
   npm-package:
     name: Assemble and verify independent @nexusq/wasm npm package (dry-run only)
-    needs: wasm
+    needs: validate-committed
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
