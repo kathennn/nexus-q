@@ -80,6 +80,17 @@ EXPECTED_GENERATE_ACTION_REFS = [
     "Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0",
 ]
 WORKFLOW_PATH = ".github/workflows/playground-wasm.yml"
+# The generate job must contain exactly these two web build commands, in
+# this order (A/B reproducibility pair), and exactly this wasm-pack
+# install command. Any deviation fails closed, including when validating
+# a legacy manifest without generation_parameters.
+EXPECTED_WASM_PACK_INSTALL = "cargo install wasm-pack --version '=0.13.1' --locked"
+EXPECTED_BUILD_COMMANDS = [
+    'wasm-pack build crates/nexusq-wasm --target web --release '
+    '--out-dir "$RUNNER_TEMP/pkg-a" --out-name nexusq_wasm',
+    'wasm-pack build crates/nexusq-wasm --target web --release '
+    '--out-dir "$RUNNER_TEMP/pkg-b" --out-name nexusq_wasm',
+]
 # Documented local generation route; its contents can alter the package.
 GENERATION_FILES = [
     "scripts/build-playground-wasm.sh",
@@ -196,10 +207,9 @@ def generation_parameters() -> dict:
             block, "Binaryen download URL"),
         "environment": sorted(re.findall(
             r"^\s+([A-Z][A-Z0-9_]*):\s*(\S.*)$", block, re.MULTILINE)),
-        "build_commands": sorted(
-            " ".join(line.split()) for line in block.splitlines()
-            if "wasm-pack build crates/nexusq-wasm" in line
-            and "--target web" in line),
+        "build_commands": [
+            " ".join(line.split()).removeprefix("run: ") for line in block.splitlines()
+            if "wasm-pack build" in line and "--target web" in line],
         "tools": TOOLS,
         "build_flags": BUILD_FLAGS,
         "generation_files": {
@@ -218,6 +228,15 @@ def generation_parameters() -> dict:
             "changes fail closed")
     if "# 1.88.0" not in block:
         raise SystemExit("dtolnay/rust-toolchain pin lacks its 1.88.0 comment")
+    install_commands = [
+        " ".join(line.split()).removeprefix("run: ") for line in block.splitlines()
+        if "cargo install wasm-pack" in line]
+    if install_commands != [EXPECTED_WASM_PACK_INSTALL]:
+        raise SystemExit(
+            "generate job must contain exactly the expected wasm-pack "
+            f"install command {EXPECTED_WASM_PACK_INSTALL!r} (version "
+            f"{TOOLS['wasm_pack']} with --locked); found "
+            f"{install_commands!r}")
     if params["wasm_pack_install"] != TOOLS["wasm_pack"]:
         raise SystemExit("workflow wasm-pack pin does not match manifest tools")
     if params["binaryen_archive_sha256"] != TOOLS["binaryen_archive_sha256"]:
@@ -225,8 +244,12 @@ def generation_parameters() -> dict:
             "workflow Binaryen archive SHA-256 does not match manifest tools")
     if f"version_{TOOLS['wasm_opt']}" not in params["binaryen_download_url"]:
         raise SystemExit("workflow Binaryen version does not match manifest tools")
-    if not params["build_commands"]:
-        raise SystemExit("no web wasm-pack build command in generate job")
+    if params["build_commands"] != EXPECTED_BUILD_COMMANDS:
+        raise SystemExit(
+            "generate job must contain exactly the two expected web "
+            "wasm-pack build commands (A/B destinations, in order): "
+            f"{EXPECTED_BUILD_COMMANDS!r}; found "
+            f"{params['build_commands']!r}")
     # Environment tuples become lists for a stable JSON representation.
     params["environment"] = [list(pair) for pair in params["environment"]]
     return params
