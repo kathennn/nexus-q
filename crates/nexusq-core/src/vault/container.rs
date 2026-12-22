@@ -521,7 +521,7 @@ impl Vault {
         let mut nonce = [0u8; BODY_NONCE_LEN];
         rng.fill_bytes(&mut nonce)?;
 
-        let body_bytes = Zeroizing::new(serde_helpers::to_vec(body)?);
+        let body_bytes = serde_helpers::to_vec_zeroizing(body, 8192)?;
         let header_bytes = serde_helpers::to_vec(header)?;
 
         let ciphertext = aead::encrypt(
@@ -1834,7 +1834,7 @@ impl Session {
         // reached, and the destruction is durable only after a
         // successful lock persists the body.
         record.material.zeroize_and_clear();
-        let empty = match record.material {
+        let empty = match &record.material {
             super::record::WrappedKeyMaterial::Symmetric(_) => {
                 super::record::WrappedKeyMaterial::Symmetric(Vec::new())
             }

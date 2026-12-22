@@ -75,7 +75,7 @@ pub fn encrypt_file_to_public_key(
     metadata: Vec<u8>,
 ) -> Result<PathBuf, EnvelopeError> {
     let input = input.as_ref();
-    let plaintext = Zeroizing::new(fs::read(input)?);
+    let plaintext = super::serde_helpers::read_sensitive_file(input, None)?;
     let envelope_bytes =
         envelope::build_envelope_to_public_key(recipient_public_key, &plaintext, metadata)?;
     let output = encrypted_path_for(input);
@@ -129,7 +129,7 @@ pub fn encrypt_file_with_key_and_cipher(
     metadata: Vec<u8>,
 ) -> Result<PathBuf, EnvelopeError> {
     let input = input.as_ref();
-    let plaintext = Zeroizing::new(fs::read(input)?);
+    let plaintext = super::serde_helpers::read_sensitive_file(input, None)?;
     let envelope_bytes = envelope::build_envelope_with_vault_cipher(
         vault_cipher,
         kek,
@@ -223,7 +223,8 @@ pub fn encrypt_file_with_key_and_cipher_controlled(
         0,
         total,
     ));
-    let plaintext = Zeroizing::new(fs::read(input).map_err(EnvelopeError::Io)?);
+    let plaintext =
+        super::serde_helpers::read_sensitive_file(input, None).map_err(EnvelopeError::Io)?;
     if plaintext.len() as u64 != total {
         return Err(EnvelopeError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
