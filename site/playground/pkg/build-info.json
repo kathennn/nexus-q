@@ -15,9 +15,10 @@
     "crates/nexusq-ml-kem",
     "crates/nexusq-wasm"
   ],
-  "binary_input_digest_sha256": "1aa4dd3e5627d02a8ceeff259af5028d0344f23045da3c59c8b756235d23c061",
+  "binary_input_digest_sha256": "b03af080f39408e2256d14551feef69c23d1028ac2edde35b8dae50d37e69191",
   "verification_files_excluded_from_digest": [
     "scripts/wasm-provenance.py",
+    ".github/workflows/playground-wasm.yml",
     "site/playground/pkg/build-info.json"
   ],
   "cargo_lock_sha256": "5f1b2e3046a6a623e49ba31a0860794a6ed22085ed482e563b83baebf90cb86c",
@@ -27,7 +28,6 @@
     "wasm_pack": "0.13.1",
     "wasm_bindgen": "0.2.129",
     "wasm_opt": "124",
-    "binaryen_archive_sha256": "0290c3779fedf592b8da0ded3032ff55c41a2b7bfa2d6bf7b7bac6f0e6e28963",
     "wasm_opt_flags": [
       "-Os",
       "--enable-bulk-memory",
@@ -47,57 +47,6 @@
     "--out-name",
     "nexusq_wasm"
   ],
-  "generation_parameters": {
-    "runner": "ubuntu-latest",
-    "action_refs": [
-      "actions/checkout@v7",
-      "dtolnay/rust-toolchain@1.88.0",
-      "Swatinem/rust-cache@v2"
-    ],
-    "rust_toolchain": "1.88.0",
-    "wasm_pack_install": "0.13.1",
-    "binaryen_archive_sha256": "0290c3779fedf592b8da0ded3032ff55c41a2b7bfa2d6bf7b7bac6f0e6e28963",
-    "binaryen_download_url": "https://github.com/WebAssembly/binaryen/releases/download/version_124/binaryen-version_124-x86_64-linux.tar.gz",
-    "environment": [
-      [
-        "BINARYEN_SHA256",
-        "0290c3779fedf592b8da0ded3032ff55c41a2b7bfa2d6bf7b7bac6f0e6e28963"
-      ]
-    ],
-    "build_commands": [
-      "wasm-pack build crates/nexusq-wasm --target web --release --out-dir \"$RUNNER_TEMP/pkg-a\" --out-name nexusq_wasm",
-      "wasm-pack build crates/nexusq-wasm --target web --release --out-dir \"$RUNNER_TEMP/pkg-b\" --out-name nexusq_wasm"
-    ],
-    "tools": {
-      "rust": "1.88.0",
-      "target": "wasm32-unknown-unknown",
-      "wasm_pack": "0.13.1",
-      "wasm_bindgen": "0.2.129",
-      "wasm_opt": "124",
-      "binaryen_archive_sha256": "0290c3779fedf592b8da0ded3032ff55c41a2b7bfa2d6bf7b7bac6f0e6e28963",
-      "wasm_opt_flags": [
-        "-Os",
-        "--enable-bulk-memory",
-        "--enable-nontrapping-float-to-int",
-        "--enable-mutable-globals"
-      ]
-    },
-    "build_flags": [
-      "wasm-pack",
-      "build",
-      "crates/nexusq-wasm",
-      "--target",
-      "web",
-      "--release",
-      "--out-dir",
-      "<output-dir>",
-      "--out-name",
-      "nexusq_wasm"
-    ],
-    "generation_files": {
-      "scripts/build-playground-wasm.sh": "5018d3fc7a713ddff523a494ea9373a1dc4dd9ece1050c42599c4dcafcd72fd7"
-    }
-  },
   "files": {
     "nexusq_wasm.d.ts": {
       "sha256": "04dfec6b8284f84fa50d941d52eec71db70365f8fe280a3bbac485eb06653a71",

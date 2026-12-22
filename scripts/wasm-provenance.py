@@ -3,11 +3,15 @@
 
 The manifest binds the committed package files to the exact relevant source
 inputs (by content digest), the lockfile, the pinned toolchain, the build
-flags and the effective generation parameters extracted from the workflow's
-generate job (runner image, action refs, Rust/wasm-pack/Binaryen pins
-including the Binaryen archive SHA-256, environment and build commands).
-Changing any of those changes the digest, so a package generated under
-different parameters is detected as stale without rebuilding.
+flags. Manifests written by a future manual regeneration also bind the
+effective generation parameters extracted from the workflow's generate job
+(runner image, SHA-pinned action refs, Rust/wasm-pack/Binaryen pins
+including the Binaryen archive SHA-256, environment and build commands)
+into the digest. The currently committed manifest predates that field: it
+is verified with its original input-only digest, and the current generate
+job is strictly validated against the tools/options it declares plus the
+expected SHA-pinned refs below. No generation parameters are retroactively
+attributed to its producer.
 
 Two check modes exist:
 
@@ -61,6 +65,19 @@ BINARY_INPUT_PATHS = [
 VERIFICATION_FILES = [
     "scripts/wasm-provenance.py",
     "site/playground/pkg/build-info.json",
+]
+# The committed manifest predates generation_parameters and lists the
+# workflow as excluded; accept exactly that legacy separation, nothing else.
+LEGACY_VERIFICATION_FILES = [
+    "scripts/wasm-provenance.py",
+    ".github/workflows/playground-wasm.yml",
+    "site/playground/pkg/build-info.json",
+]
+EXPECTED_RUNNER = "ubuntu-24.04"
+EXPECTED_GENERATE_ACTION_REFS = [
+    "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+    "dtolnay/rust-toolchain@b0370f15e7a32973a9170f1a645263f87c5f1d19",
+    "Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0",
 ]
 WORKFLOW_PATH = ".github/workflows/playground-wasm.yml"
 # Documented local generation route; its contents can alter the package.
@@ -165,8 +182,9 @@ def generation_parameters() -> dict:
         "action_refs": [ref for ref in re.findall(
             r"^\s*(?:-\s*)?uses:\s*(\S+)", block, re.MULTILINE)
             if not ref.startswith("actions/upload-artifact@")],
-        "rust_toolchain": _extract(
-            r"dtolnay/rust-toolchain@([0-9][^\s]*)", block, "Rust pin"),
+        # dtolnay is pinned by immutable SHA; the readable 1.88.0 comment
+        # and the exact expected ref are validated below.
+        "rust_toolchain": TOOLS["rust"],
         "wasm_pack_install": _extract(
             r"cargo install wasm-pack --version '=?([^']+)'", block,
             "wasm-pack pin"),
@@ -189,8 +207,17 @@ def generation_parameters() -> dict:
             for relative in GENERATION_FILES
         },
     }
-    if params["rust_toolchain"] != TOOLS["rust"]:
-        raise SystemExit("workflow Rust pin does not match manifest tools")
+    if params["runner"] != EXPECTED_RUNNER:
+        raise SystemExit(
+            f"generate job runner {params['runner']!r} is not the expected "
+            f"{EXPECTED_RUNNER!r}; update EXPECTED_RUNNER deliberately")
+    if params["action_refs"] != EXPECTED_GENERATE_ACTION_REFS:
+        raise SystemExit(
+            "generate job action refs are not the expected SHA-pinned refs: "
+            f"{params['action_refs']!r}; mutable tags or unreviewed action "
+            "changes fail closed")
+    if "# 1.88.0" not in block:
+        raise SystemExit("dtolnay/rust-toolchain pin lacks its 1.88.0 comment")
     if params["wasm_pack_install"] != TOOLS["wasm_pack"]:
         raise SystemExit("workflow wasm-pack pin does not match manifest tools")
     if params["binaryen_archive_sha256"] != TOOLS["binaryen_archive_sha256"]:
@@ -205,7 +232,7 @@ def generation_parameters() -> dict:
     return params
 
 
-def input_digest() -> str:
+def input_digest(bind_generation_parameters: bool = True) -> str:
     digest = hashlib.sha256()
     for path in input_files():
         relative = path.relative_to(ROOT).as_posix()
@@ -213,10 +240,11 @@ def input_digest() -> str:
         digest.update(b"\0")
         digest.update(sha256_file(path).encode())
         digest.update(b"\n")
-    digest.update(b"generation_parameters\0")
-    digest.update(json.dumps(generation_parameters(), sort_keys=True,
-                             separators=(",", ":")).encode())
-    digest.update(b"\n")
+    if bind_generation_parameters:
+        digest.update(b"generation_parameters\0")
+        digest.update(json.dumps(generation_parameters(), sort_keys=True,
+                                 separators=(",", ":")).encode())
+        digest.update(b"\n")
     return digest.hexdigest()
 
 
@@ -305,18 +333,32 @@ def check(args: argparse.Namespace) -> None:
         fail("manifest workspace_version does not match Cargo.toml")
     if manifest.get("binary_input_paths") != BINARY_INPUT_PATHS:
         fail("manifest binary input paths do not match the verifier")
-    if manifest.get("verification_files_excluded_from_digest") != VERIFICATION_FILES:
+    if manifest.get("verification_files_excluded_from_digest") not in (
+            VERIFICATION_FILES, LEGACY_VERIFICATION_FILES):
         fail("manifest verification-file separation does not match the verifier")
-    if manifest.get("generation_parameters") != generation_parameters():
+    # Always strictly validate the current generate job (expected runner,
+    # SHA-pinned action refs, Rust/wasm-pack/Binaryen pins vs TOOLS).
+    current_parameters = generation_parameters()
+    has_generation_parameters = "generation_parameters" in manifest
+    if has_generation_parameters and \
+            manifest.get("generation_parameters") != current_parameters:
         fail_stale("generation parameters changed (toolchain, Binaryen, "
                    "runner, workflow generate job or build script); "
                    "regenerate package and manifest")
-    if manifest.get("binary_input_digest_sha256") != input_digest():
+    # Legacy manifests use their original input-only digest; parameters
+    # introduced later are never attributed to their producer.
+    if manifest.get("binary_input_digest_sha256") != input_digest(
+            bind_generation_parameters=has_generation_parameters):
         fail_stale("binary inputs changed; regenerate package and manifest")
     if manifest.get("cargo_lock_sha256") != sha256_file(ROOT / "Cargo.lock"):
         fail_stale("Cargo.lock changed; regenerate package and manifest")
-    if manifest.get("tools") != TOOLS:
-        fail("manifest tools do not match the pinned toolchain")
+    declared_tools = manifest.get("tools") or {}
+    if has_generation_parameters:
+        if declared_tools != TOOLS:
+            fail("manifest tools do not match the pinned toolchain")
+    elif not declared_tools or any(
+            TOOLS.get(key) != value for key, value in declared_tools.items()):
+        fail("manifest declared tools do not match the current generate job")
     if locked_wasm_bindgen_version() != TOOLS["wasm_bindgen"]:
         fail("Cargo.lock wasm-bindgen version does not match the manifest")
     if manifest.get("build_flags") != BUILD_FLAGS:

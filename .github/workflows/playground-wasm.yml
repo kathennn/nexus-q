@@ -58,7 +58,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # Lightweight consistency/freshness gate for every PR and push: the
       # manifest digest covers the binary inputs, so a stale committed
       # package fails here without compiling anything. Generation is manual
@@ -81,22 +81,22 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.88.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@b0370f15e7a32973a9170f1a645263f87c5f1d19 # 1.88.0
         with:
           targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Check WASM bridge
         run: cargo check -p nexusq-wasm --target wasm32-unknown-unknown --locked
 
   generate:
     name: Generate and verify browser WebAssembly package (manual only)
     if: github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.88.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@b0370f15e7a32973a9170f1a645263f87c5f1d19 # 1.88.0
         with:
           targets: wasm32-unknown-unknown
           components: rustfmt
@@ -113,7 +113,7 @@ jobs:
           echo "$BINARYEN_SHA256  $archive" | sha256sum --check --strict
           tar --extract --gzip --file "$archive" --directory "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/binaryen-version_124/bin" >> "$GITHUB_PATH"
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Check WASM bridge
@@ -137,7 +137,7 @@ jobs:
           done
       - name: Upload rebuilt package for provenance regeneration
         id: rebuilt
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nexusq-playground-wasm-rebuilt
           path: ${{ runner.temp }}/pkg-a/
@@ -193,7 +193,7 @@ jobs:
       # stale by definition. The rebuilt artifact above is always kept.
       - name: Upload browser package for preview and release
         if: steps.freshness.outcome == 'success'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nexusq-playground-wasm
           path: site/playground/pkg/
@@ -212,13 +212,13 @@ jobs:
     name: Assemble and verify WASM artifact bundle (manual only)
     if: github.event_name == 'workflow_dispatch'
     needs: generate
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: nexusq-playground-wasm-rebuilt
           path: ${{ runner.temp }}/pkg-rebuilt
@@ -252,7 +252,7 @@ jobs:
             exit 1
           fi
       - name: Upload final WASM artifact bundle
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nexusq-wasm-4.2.0-${{ github.sha }}
           path: ${{ runner.temp }}/wasm-dist/
@@ -285,8 +285,8 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '22'
       - name: Assemble @nexusq/wasm staging package

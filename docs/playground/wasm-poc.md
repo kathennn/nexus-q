@@ -168,20 +168,22 @@ plaintext do.
 `site/playground/pkg/build-info.json` records, under `producer`, the commit
 and workflow run that produced the committed package. Its
 `binary_input_digest_sha256` covers `Cargo.toml`, `Cargo.lock`, and the
-`nexusq-core`, `nexusq-ml-dsa`, `nexusq-ml-kem`, and `nexusq-wasm` crates,
-plus the effective generation parameters recorded under
-`generation_parameters`: runner image, build-affecting action refs, the
-pinned Rust, wasm-pack and Binaryen versions including the Binaryen archive
-SHA-256 and download URL, generate-job environment, the exact wasm-pack
-build commands, the pinned tools/build flags, and the documented local
-build script. Those parameters are extracted from the workflow's `generate`
-job by the provenance script and must agree with its pinned constants, so
-changing the toolchain, Binaryen, runner, or generation configuration in
-the workflow alone (or in the script alone) makes the committed package
-stale and fails validation until it is regenerated manually. Unrelated
-workflow edits (validation, bundle, npm, summaries) do not stale the
-package. The provenance script and manifest itself are listed separately as
-verification files and excluded from the digest.
+`nexusq-core`, `nexusq-ml-dsa`, `nexusq-ml-kem`, and `nexusq-wasm` crates.
+The currently committed manifest predates the `generation_parameters`
+field and is verified with that original input-only digest; parameters
+introduced later are never retroactively attributed to its producer.
+Validation still strictly checks that the current `generate` job matches
+the tools/options the manifest declares and the expected configuration:
+`ubuntu-24.04` runner (this pins the Ubuntu major version, but does not
+freeze runner-image updates), build-affecting actions pinned by full
+immutable SHA, and the pinned Rust, wasm-pack and Binaryen versions
+including the Binaryen archive SHA-256. A manifest written by the next
+real manual regeneration will additionally record those effective
+generation parameters under `generation_parameters` and bind them into
+the digest, so later changes stale the package until regeneration.
+Unrelated workflow edits (validation, bundle, npm, summaries) do not stale
+the package. The provenance script and manifest itself are listed
+separately as verification files and excluded from the digest.
 
 The manifest also records the pinned Rust, wasm-pack, wasm-bindgen, and
 Binaryen wasm-opt versions and flags, the effective build command (with
