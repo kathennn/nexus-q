@@ -1,0 +1,43 @@
+name: Docs link check
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'README.md'
+      - 'CONTRIBUTING.md'
+      - 'SUPPORT.md'
+      - 'docs/user/**'
+      - 'scripts/check_doc_links.py'
+      - 'scripts/check_doc_links.test.py'
+      - '.github/workflows/docs-links.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'README.md'
+      - 'CONTRIBUTING.md'
+      - 'SUPPORT.md'
+      - 'docs/user/**'
+      - 'scripts/check_doc_links.py'
+      - 'scripts/check_doc_links.test.py'
+      - '.github/workflows/docs-links.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nexusq-docs-links-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  docs-links:
+    name: Relative Markdown link check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Checker regression tests
+        run: python3 scripts/check_doc_links.test.py
+      - name: Check relative documentation links
+        run: python3 scripts/check_doc_links.py
