@@ -54,4 +54,7 @@ with `Seed::from_bytes([u8; 32])` and read it only via the explicit
 interoperability, so `KeyExport::to_bytes()` still returns the plain
 `Array<u8, U32>` — calling it exports raw secret material that does not
 wipe itself; wrap the result in `Zeroizing` immediately. The legacy
-expanded signing-key encoding is no longer public API; use seeds.
+expanded signing-key encoding is no longer public API and its type is
+crate-private (not nameable by callers); use seeds. Controlled secret
+temporaries are wiped best-effort, which never guarantees physical
+erasure of copies made by moves, registers, or callees.

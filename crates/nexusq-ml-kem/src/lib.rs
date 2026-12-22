@@ -81,8 +81,6 @@ pub use kem::{
 pub use ml_kem_512::MlKem512;
 pub use ml_kem_768::MlKem768;
 pub use ml_kem_1024::MlKem1024;
-#[doc(hidden)]
-pub use param::ExpandedDecapsulationKey;
 pub use param::ParameterSet;
 pub use seed::Seed;
 
@@ -275,6 +273,8 @@ pub type SharedKey = Array<u8, U32>;
 #[cfg(test)]
 #[cfg(feature = "getrandom")]
 mod test {
+    extern crate alloc;
+
     use super::*;
     use crate::{MlKem512, MlKem768, MlKem1024, param::KemParams};
     use ::kem::{Encapsulate, Generate, InvalidKey, TryDecapsulate};
@@ -330,7 +330,8 @@ mod test {
     {
         let mut rng = UnwrapErr(SysRng);
         let dk_original = DecapsulationKey::<P>::generate_from_rng(&mut rng);
-        let dk_encoded = dk_original.to_expanded_bytes_for_trusted_backend();
+        let mut dk_encoded = alloc::vec![0u8; P::DecapsulationKeySize::USIZE];
+        dk_original.write_expanded_bytes_for_trusted_backend(&mut dk_encoded);
         let dk_decoded =
             DecapsulationKey::from_expanded_bytes_for_trusted_backend(&dk_encoded).unwrap();
         assert_eq!(dk_original, dk_decoded);
@@ -350,7 +351,8 @@ mod test {
         let mut rng = UnwrapErr(SysRng);
         let dk_original = DecapsulationKey::<P>::generate_from_rng(&mut rng);
 
-        let mut dk_encoded = dk_original.to_expanded_bytes_for_trusted_backend();
+        let mut dk_encoded = alloc::vec![0u8; P::DecapsulationKeySize::USIZE];
+        dk_original.write_expanded_bytes_for_trusted_backend(&mut dk_encoded);
 
         // Corrupt the hash value
         let hash_offset = P::NttVectorSize::USIZE + P::EncryptionKeySize::USIZE;

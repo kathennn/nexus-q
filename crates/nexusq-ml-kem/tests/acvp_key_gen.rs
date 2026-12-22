@@ -83,7 +83,8 @@ macro_rules! verify_group {
 
             // ACVP serializes dk in the legacy expanded form; compare against
             // the expanded encoding of the seed-derived key.
-            let expanded = dk.to_expanded_bytes_for_trusted_backend();
+            let mut expanded = vec![0u8; tc.dk.len()];
+            dk.write_expanded_bytes_for_trusted_backend(&mut expanded);
             assert_eq!(
                 expanded.as_slice(),
                 tc.dk.as_slice(),

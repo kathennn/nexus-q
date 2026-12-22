@@ -40,6 +40,11 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 /// let seed = ml_kem::Seed::from_bytes([0u8; 64]);
 /// let _same = seed == seed;
 /// ```
+/// The legacy expanded-key type is crate-private and not nameable:
+///
+/// ```compile_fail
+/// let _expanded: ml_kem::ExpandedDecapsulationKey<ml_kem::MlKem768>;
+/// ```
 pub struct Seed([u8; 64]);
 
 impl Seed {
@@ -63,6 +68,15 @@ impl Seed {
     #[must_use]
     pub fn expose_bytes(&self) -> &[u8; 64] {
         &self.0
+    }
+
+    /// Build directly from the `d`/`z` halves without an intermediate
+    /// concatenated array copy (#83, M4).
+    pub(crate) fn from_halves(d: &[u8], z: &[u8]) -> Self {
+        let mut bytes = [0u8; 64];
+        bytes[..32].copy_from_slice(d);
+        bytes[32..].copy_from_slice(z);
+        Self(bytes)
     }
 
     pub(crate) fn from_array(array: Array<u8, U64>) -> Self {

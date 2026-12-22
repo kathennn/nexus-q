@@ -48,4 +48,7 @@ interoperability, so `KeyExport::to_bytes()` still returns the plain
 `Array<u8, U64>` — calling it exports raw secret material that does not
 wipe itself; wrap the result in `Zeroizing` immediately. The same applies
 to `SharedKey`, which the KEM traits return as a plain array. The legacy
-expanded decapsulation-key encoding is no longer public API; use seeds.
+expanded decapsulation-key encoding is no longer public API and its
+type is crate-private (not nameable by callers); use seeds. Controlled
+secret temporaries are wiped best-effort, which never guarantees
+physical erasure of copies made by moves, registers, or callees.

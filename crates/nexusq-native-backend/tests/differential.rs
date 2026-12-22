@@ -40,9 +40,11 @@ macro_rules! kem_diff {
                     rpk.to_bytes().as_slice(),
                     "pk mismatch iter {i}"
                 );
+                let mut expanded = vec![0u8; nsk.as_bytes().as_slice().len()];
+                rsk.write_expanded_bytes_for_trusted_backend(&mut expanded);
                 assert_eq!(
                     nsk.as_bytes().as_slice(),
-                    rsk.to_expanded_bytes_for_trusted_backend().as_slice(),
+                    expanded.as_slice(),
                     "sk mismatch iter {i}"
                 );
 
@@ -122,11 +124,12 @@ fn mldsa65_matches_rustcrypto() {
             rvk.encode().as_slice(),
             "pk mismatch iter {i}"
         );
+        let mut expanded = vec![0u8; nsk.as_bytes().as_slice().len()];
+        rkp.expanded_key()
+            .write_expanded_for_trusted_backend(&mut expanded);
         assert_eq!(
             nsk.as_bytes().as_slice(),
-            rkp.expanded_key()
-                .to_expanded_for_trusted_backend()
-                .as_slice(),
+            expanded.as_slice(),
             "sk mismatch iter {i}"
         );
 

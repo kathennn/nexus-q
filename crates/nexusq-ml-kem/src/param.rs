@@ -207,11 +207,11 @@ pub(crate) type EncapsulationKeySize<P> = <P as PkeParams>::EncryptionKeySize;
 
 /// Serialized decapsulation key after having been expanded from a [`Seed`].
 ///
-/// Not public API: re-exported doc-hidden only so the trusted native
-/// backend bridge signatures can name it (issue #83, finding M4). Plain
-/// secret material; no semver stability.
-#[doc(hidden)]
-pub type ExpandedDecapsulationKey<P> = Array<u8, <P as KemParams>::DecapsulationKeySize>;
+/// Crate-private (issue #83, finding M4): the expanded form is not
+/// public API and this type is deliberately not nameable outside the
+/// crate. The trusted-backend bridge speaks in byte slices instead, so
+/// no public signature mentions this alias. Plain secret material.
+pub(crate) type ExpandedDecapsulationKey<P> = Array<u8, <P as KemParams>::DecapsulationKeySize>;
 
 impl<P> KemParams for P
 where

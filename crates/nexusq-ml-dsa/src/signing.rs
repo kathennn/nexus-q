@@ -3,12 +3,12 @@
 //! These types implement signature generation.
 
 use crate::{
-    B32, B64, ExpandedSigningKeyBytes, MlDsaParams, MuBuilder, Seed, Signature, VerifyingKey,
+    B32, B64, MlDsaParams, MuBuilder, Seed, Signature, VerifyingKey,
     algebra::{AlgebraExt, NttMatrix, NttVector, Vector},
     crypto::H,
     hint::Hint,
     ntt::{Ntt, NttInverse},
-    param::{SamplingSize, SpecQ},
+    param::{ExpandedSigningKeyBytes, SamplingSize, SpecQ},
     sampling::{expand_a, expand_mask, expand_s, sample_in_ball},
 };
 use common::{KeyExport, KeyInit, KeySizeUser, typenum::U32};
@@ -28,8 +28,9 @@ use {
     },
 };
 
+use zeroize::Zeroize;
 #[cfg(feature = "zeroize")]
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::ZeroizeOnDrop;
 
 /// ML-DSA signing key (i.e. private/secret key).
 ///
@@ -96,6 +97,11 @@ impl<P: MlDsaParams> SigningKey<P> {
     }
 
     /// The expanded form of the signing key.
+    ///
+    /// Doc-hidden bridge for workspace consumers and tests that need
+    /// expanded-key signing operations; not a stable or private API
+    /// and not a byte export (the expanded byte type is crate-private,
+    /// issue #83 finding M4).
     #[doc(hidden)]
     #[must_use]
     pub fn expanded_key(&self) -> &ExpandedSigningKey<P> {
@@ -135,8 +141,12 @@ impl<P: MlDsaParams> KeyExport for SigningKey<P> {
 #[cfg(feature = "rand_core")]
 impl<P: MlDsaParams> Generate for SigningKey<P> {
     fn try_generate_from_rng<R: TryCryptoRng + ?Sized>(rng: &mut R) -> Result<Self, R::Error> {
-        let seed_bytes = B32::try_generate_from_rng(rng)?;
-        Ok(Self::from_seed(&Seed::from_array(seed_bytes)))
+        let mut seed_bytes = B32::try_generate_from_rng(rng)?;
+        let key = Self::from_seed(&Seed::from_array(seed_bytes));
+        // The plain generated array is a second copy of the seed;
+        // wipe it best-effort (#83, M4).
+        seed_bytes.as_mut_slice().zeroize();
+        Ok(key)
     }
 }
 
@@ -291,11 +301,14 @@ impl<P: MlDsaParams> ExpandedSigningKey<P> {
             .absorb(&[P::K::U8])
             .absorb(&[P::L::U8]);
         let rho: B32 = h.squeeze_new();
-        let rhop: B64 = h.squeeze_new();
+        let mut rhop: B64 = h.squeeze_new();
         let K: B32 = h.squeeze_new();
         let A_hat = expand_a::<P::K, P::L>(&rho);
         let s1 = expand_s::<P::L>(&rhop, P::Eta::ETA, 0);
         let s2 = expand_s::<P::K>(&rhop, P::Eta::ETA, P::L::USIZE);
+        // `rhop` is secret expansion material with no further use;
+        // wipe the controlled copy best-effort (#83, M4).
+        rhop.as_mut_slice().zeroize();
         let As1_hat = &A_hat * &s1.ntt();
         let t = &As1_hat.ntt_inverse() + &s2;
         let (t1, t0) = t.power2round();
@@ -468,20 +481,37 @@ impl<P: MlDsaParams> ExpandedSigningKey<P> {
 
     /// Decode the key from the legacy expanded byte form.
     ///
-    /// Not public API: the expanded form's public export was removed
-    /// (issue #83, finding M4). This doc-hidden bridge exists only for
-    /// known-answer tests that import expanded vectors; it carries no
-    /// semver stability. Prefer [`ExpandedSigningKey::from_seed`].
+    /// Not public or stable API: the expanded form's public export was
+    /// removed (issue #83, finding M4). This doc-hidden bridge exists
+    /// only for known-answer tests that import expanded vectors; it is
+    /// not private in the language sense and carries no semver
+    /// stability. It speaks in byte slices so the crate-private
+    /// expanded type is never nameable by callers. Prefer
+    /// [`ExpandedSigningKey::from_seed`]. The caller's slice is secret
+    /// material and remains the caller's responsibility to wipe; the
+    /// owned copy made here is wiped best-effort before returning.
     ///
     /// <div class="warning">
     /// <b>Panics</b>
     ///
     /// This does not validate expanded signing keys and can potentially
-    /// panic if keys are malformed or maliciously generated.
+    /// panic if keys are malformed, maliciously generated, or `enc`
+    /// does not have the expanded-key length for `P`.
     /// </div>
     // Algorithm 25 skDecode
     #[doc(hidden)]
-    pub fn from_expanded_for_trusted_backend(enc: &ExpandedSigningKeyBytes<P>) -> Self
+    pub fn from_expanded_for_trusted_backend(enc: &[u8]) -> Self
+    where
+        P: MlDsaParams,
+    {
+        let mut owned = ExpandedSigningKeyBytes::<P>::try_from(enc)
+            .expect("trusted expanded signing key has the specified length");
+        let key = Self::from_expanded_array(&owned);
+        owned.as_mut_slice().zeroize();
+        key
+    }
+
+    fn from_expanded_array(enc: &ExpandedSigningKeyBytes<P>) -> Self
     where
         P: MlDsaParams,
     {
@@ -496,29 +526,35 @@ impl<P: MlDsaParams> ExpandedSigningKey<P> {
         )
     }
 
-    /// Encode the key in the legacy expanded byte form.
+    /// Write the legacy expanded byte form into `out`.
     ///
-    /// Not public API (see
-    /// [`ExpandedSigningKey::from_expanded_for_trusted_backend`]): the
-    /// result is plain secret material that does not wipe itself; wrap
-    /// it in `Zeroizing` immediately. Prefer [`SigningKey::to_seed`].
+    /// Not public or stable API (see
+    /// [`ExpandedSigningKey::from_expanded_for_trusted_backend`]).
+    /// `out` receives plain secret material that does not wipe itself;
+    /// pass a `Zeroizing` buffer. The internal expanded temporary is
+    /// wiped best-effort after copying. Prefer [`SigningKey::to_seed`].
+    ///
+    /// # Panics
+    /// If `out` does not have the expanded-key length for `P`.
     // Algorithm 24 skEncode
     #[doc(hidden)]
-    pub fn to_expanded_for_trusted_backend(&self) -> ExpandedSigningKeyBytes<P>
+    pub fn write_expanded_for_trusted_backend(&self, out: &mut [u8])
     where
         P: MlDsaParams,
     {
         let s1_enc = P::encode_s1(&self.s1);
         let s2_enc = P::encode_s2(&self.s2);
         let t0_enc = P::encode_t0(&self.t0);
-        P::concat_sk(
+        let mut expanded = P::concat_sk(
             self.rho.clone(),
             self.K.clone(),
             self.tr.clone(),
             s1_enc,
             s2_enc,
             t0_enc,
-        )
+        );
+        out.copy_from_slice(expanded.as_slice());
+        expanded.as_mut_slice().zeroize();
     }
 }
 

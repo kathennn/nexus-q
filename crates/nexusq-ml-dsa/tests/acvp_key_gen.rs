@@ -74,7 +74,8 @@ fn verify_group<P: MlDsaParams>(group: &TestGroup) {
         // ACVP serializes sk in the expanded form; the comparison goes through
         // the doc-hidden trusted-backend expanded bridge. Key generation itself
         // is the seed-based FIPS 204 ML-DSA.KeyGen_internal path.
-        let expanded = esk.to_expanded_for_trusted_backend();
+        let mut expanded = vec![0u8; tc.sk.len()];
+        esk.write_expanded_for_trusted_backend(&mut expanded);
         assert_eq!(
             expanded.as_slice(),
             tc.sk.as_slice(),

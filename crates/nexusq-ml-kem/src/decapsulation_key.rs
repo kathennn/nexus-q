@@ -20,8 +20,9 @@ use module_lattice::{
 };
 use rand_core::{TryCryptoRng, TryRng};
 
+use zeroize::Zeroize;
 #[cfg(feature = "zeroize")]
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::ZeroizeOnDrop;
 
 /// RAII guard for the temporary owned copy of `z` (the implicit-rejection
 /// secret) made while constructing a [`DecapsulationKey`] from expanded
@@ -108,27 +109,45 @@ where
     #[inline]
     #[must_use]
     pub fn from_seed(seed: Seed) -> Self {
-        // `d`/`z` are copied out of the seed; the seed itself wipes on
-        // drop at the end of this function (#83, M4/M5).
-        let (d, z) = Array::<u8, U64>::from(*seed.expose_bytes()).split();
+        // Copy `d`/`z` directly out of the seed halves: no intermediate
+        // full-seed array copy is created (#83, M4). The two halves
+        // become key material in `generate_deterministic`; the seed
+        // itself wipes on drop at the end of this function. Wiping is
+        // best-effort and never guarantees physical erasure of copies
+        // made by moves or register spills.
+        let bytes = seed.expose_bytes();
+        let d = B32::from(<[u8; 32]>::try_from(&bytes[..32]).expect("seed half is 32 bytes"));
+        let z = B32::from(<[u8; 32]>::try_from(&bytes[32..]).expect("seed half is 32 bytes"));
         Self::generate_deterministic(d, z)
     }
 
     /// Initialize a [`DecapsulationKey`] from the serialized expanded key
     /// form, with full validation.
     ///
-    /// Not public API: the expanded form is a legacy serialization and
-    /// its public export was removed (issue #83, finding M4). This
-    /// doc-hidden bridge exists only for the trusted native backend and
-    /// for known-answer tests that import expanded vectors; it carries
-    /// no semver stability. Prefer [`DecapsulationKey::from_seed`].
+    /// Not public or stable API: the expanded form is a legacy
+    /// serialization and its public export was removed (issue #83,
+    /// finding M4). This doc-hidden bridge exists only for the trusted
+    /// native backend and for known-answer tests that import expanded
+    /// vectors; it is not private in the language sense, carries no
+    /// semver stability, and must not be treated as a supported import
+    /// path. It speaks in byte slices so the crate-private expanded
+    /// type is never nameable by callers. Prefer
+    /// [`DecapsulationKey::from_seed`]. The caller's slice is secret
+    /// material and remains the caller's responsibility to wipe; the
+    /// owned copy made here is wiped best-effort before returning.
     ///
     /// # Errors
-    /// - Returns [`InvalidKey`] in the event the expanded key failed validation
+    /// - Returns [`InvalidKey`] if the length is wrong or the expanded
+    ///   key failed validation
     #[doc(hidden)]
-    pub fn from_expanded_bytes_for_trusted_backend(
-        enc: &ExpandedDecapsulationKey<P>,
-    ) -> Result<Self, InvalidKey> {
+    pub fn from_expanded_bytes_for_trusted_backend(enc: &[u8]) -> Result<Self, InvalidKey> {
+        let mut owned = ExpandedDecapsulationKey::<P>::try_from(enc).map_err(|_| InvalidKey)?;
+        let result = Self::from_expanded_array(&owned);
+        owned.as_mut_slice().zeroize();
+        result
+    }
+
+    fn from_expanded_array(enc: &ExpandedDecapsulationKey<P>) -> Result<Self, InvalidKey> {
         let (dk_pke, ek_pke, h, z) = P::split_dk(enc);
         // Guard first: early returns below must wipe the temporary `z` copy.
         let z = TemporaryZ::new(z);
@@ -153,8 +172,21 @@ where
     ///
     /// This skips redundant public-key modulus/hash validation because the bytes are assumed
     /// to be the direct output of the trusted generator. Never use with external key material.
+    /// Not public or stable API (see
+    /// [`DecapsulationKey::from_expanded_bytes_for_trusted_backend`]).
+    ///
+    /// # Panics
+    /// If `enc` does not have the expanded-key length for `P`.
     #[doc(hidden)]
-    pub fn from_generated_expanded_bytes(enc: &ExpandedDecapsulationKey<P>) -> Self {
+    pub fn from_generated_expanded_bytes(enc: &[u8]) -> Self {
+        let mut owned = ExpandedDecapsulationKey::<P>::try_from(enc)
+            .expect("trusted generated expanded key has the specified length");
+        let key = Self::from_generated_expanded_array(&owned);
+        owned.as_mut_slice().zeroize();
+        key
+    }
+
+    fn from_generated_expanded_array(enc: &ExpandedDecapsulationKey<P>) -> Self {
         let (dk_pke, ek_pke, _h, z) = P::split_dk(enc);
         let z = TemporaryZ::new(z);
         let dk_pke = MaybeBox::new(DecryptionKey::from_bytes(dk_pke));
@@ -172,8 +204,21 @@ where
     ///
     /// The embedded public-key hash is reused, avoiding a second public-key decode and hash.
     /// Only use with direct output from a successful trusted key-generation operation.
+    /// Not public or stable API (see
+    /// [`DecapsulationKey::from_expanded_bytes_for_trusted_backend`]).
+    ///
+    /// # Panics
+    /// If `enc` does not have the expanded-key length for `P`.
     #[doc(hidden)]
-    pub fn from_generated_expanded_bytes_with_public(
+    pub fn from_generated_expanded_bytes_with_public(enc: &[u8]) -> (Self, EncapsulationKey<P>) {
+        let mut owned = ExpandedDecapsulationKey::<P>::try_from(enc)
+            .expect("trusted generated expanded key has the specified length");
+        let keys = Self::from_generated_expanded_array_with_public(&owned);
+        owned.as_mut_slice().zeroize();
+        keys
+    }
+
+    fn from_generated_expanded_array_with_public(
         enc: &ExpandedDecapsulationKey<P>,
     ) -> (Self, EncapsulationKey<P>) {
         let (dk_pke, ek_pke, h, z) = P::split_dk(enc);
@@ -208,22 +253,29 @@ where
     #[inline]
     #[must_use]
     pub fn to_seed(&self) -> Option<Seed> {
-        self.d.as_ref().map(|d| Seed::from_array(d.concat(*self.z)))
+        self.d
+            .as_ref()
+            .map(|d| Seed::from_halves(d.as_slice(), self.z.as_slice()))
     }
 
-    /// Serialize to the legacy expanded form for the trusted native
-    /// backend bridge.
+    /// Write the legacy expanded form into `out` for the trusted
+    /// native backend bridge.
     ///
-    /// Not public API (see
-    /// [`DecapsulationKey::from_expanded_bytes_for_trusted_backend`]):
-    /// the result is plain secret material that does not wipe itself;
-    /// wrap it in `Zeroizing` immediately.
+    /// Not public or stable API (see
+    /// [`DecapsulationKey::from_expanded_bytes_for_trusted_backend`]).
+    /// `out` receives plain secret material that does not wipe itself;
+    /// pass a `Zeroizing` buffer. The internal expanded temporary is
+    /// wiped best-effort after copying.
+    ///
+    /// # Panics
+    /// If `out` does not have the expanded-key length for `P`.
     #[doc(hidden)]
-    #[must_use]
-    pub fn to_expanded_bytes_for_trusted_backend(&self) -> ExpandedDecapsulationKey<P> {
+    pub fn write_expanded_bytes_for_trusted_backend(&self, out: &mut [u8]) {
         let dk_pke = self.dk_pke.to_bytes();
         let ek = self.ek.to_bytes();
-        P::concat_dk(dk_pke, ek, self.ek.h(), *self.z)
+        let mut expanded = P::concat_dk(dk_pke, ek, self.ek.h(), *self.z);
+        out.copy_from_slice(expanded.as_slice());
+        expanded.as_mut_slice().zeroize();
     }
 
     /// Get the [`EncapsulationKey`] which corresponds to this [`DecapsulationKey`].
@@ -448,8 +500,12 @@ mod debug_redaction_test {
         }
 
         // Expanded form (`d` is `None`; `z` and `s_hat` must still not print).
-        let expanded = dk.to_expanded_bytes_for_trusted_backend();
-        let dk_expanded = DecapsulationKey::<P>::from_generated_expanded_bytes(&expanded);
+        let dk_expanded = {
+            use array::typenum::Unsigned as _;
+            let mut expanded = alloc::vec![0u8; <P as KemParams>::DecapsulationKeySize::USIZE];
+            dk.write_expanded_bytes_for_trusted_backend(&mut expanded);
+            DecapsulationKey::<P>::from_generated_expanded_bytes(&expanded)
+        };
         assert_eq!(format!("{dk_expanded:?}"), "DecapsulationKey { .. }");
         assert_eq!(format!("{dk_expanded:#?}"), "DecapsulationKey { .. }");
 

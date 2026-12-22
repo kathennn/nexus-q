@@ -42,6 +42,11 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 /// let seed = ml_dsa::Seed::from_bytes([0u8; 32]);
 /// let _same = seed == seed;
 /// ```
+/// The legacy expanded-key type is crate-private and not nameable:
+///
+/// ```compile_fail
+/// let _expanded: ml_dsa::ExpandedSigningKeyBytes<ml_dsa::MlDsa65>;
+/// ```
 pub struct Seed([u8; 32]);
 
 impl Seed {

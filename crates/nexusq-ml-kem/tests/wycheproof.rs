@@ -156,7 +156,9 @@ macro_rules! mlkem_keygen_seed_test {
 
                     let (dk, ek) = $kem::from_seed(&test_seed);
 
-                    assert_eq!(test_dk, dk.to_expanded_bytes_for_trusted_backend());
+                    let mut expanded = vec![0u8; test_dk.len()];
+                    dk.write_expanded_bytes_for_trusted_backend(&mut expanded);
+                    assert_eq!(test_dk.as_slice(), expanded.as_slice());
 
                     assert_eq!(test.ek.as_slice(), ek.to_bytes().as_slice());
                 }
@@ -224,20 +226,18 @@ macro_rules! mlkem_decaps_test {
                 for test in &group.tests {
                     println!("Test #{} ({:?})", test.id, &test.result);
 
-                    use ml_kem::ExpandedDecapsulationKey;
                     use ml_kem::$kem_module::{Ciphertext, DecapsulationKey};
 
-                    let test_dk: ExpandedDecapsulationKey<$kem> =
-                        match decode_optional_hex(&test.dk, "dk") {
-                            Some(dk) => dk,
-                            None => {
-                                if test.result == ExpectedResult::Invalid {
-                                    continue;
-                                } else {
-                                    panic!("failed to decode expanded decapsulation key!")
-                                }
+                    let test_dk: Vec<u8> = match test.dk.as_ref().map(|h| hex::decode(h)) {
+                        Some(Ok(dk)) => dk,
+                        _ => {
+                            if test.result == ExpectedResult::Invalid {
+                                continue;
+                            } else {
+                                panic!("failed to decode expanded decapsulation key!")
                             }
-                        };
+                        }
+                    };
 
                     let dk_result =
                         DecapsulationKey::from_expanded_bytes_for_trusted_backend(&test_dk);

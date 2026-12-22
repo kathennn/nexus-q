@@ -154,11 +154,7 @@ fn verify_group<P: MlDsaParams>(group: &TestGroup, skipped_tests: &mut usize) {
 
         // ACVP provides the expanded signing key; the doc-hidden
         // trusted-backend bridge is the only import path for that form.
-        let esk = {
-            let sk_bytes = ml_dsa::ExpandedSigningKeyBytes::<P>::try_from(tc.sk.as_slice())
-                .unwrap_or_else(|_| panic!("{at}: malformed sk length"));
-            ExpandedSigningKey::<P>::from_expanded_for_trusted_backend(&sk_bytes)
-        };
+        let esk = { ExpandedSigningKey::<P>::from_expanded_for_trusted_backend(tc.sk.as_slice()) };
 
         let signature = esk.sign_internal(&[&mp], &rnd);
         assert_eq!(

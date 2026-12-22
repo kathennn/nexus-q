@@ -28,6 +28,7 @@ use ::pkcs8::{
     spki,
 };
 use array::Array;
+use zeroize::Zeroizing;
 
 #[cfg(feature = "alloc")]
 use {
@@ -161,14 +162,19 @@ where
     fn to_pkcs8_der(&self) -> ::pkcs8::Result<pkcs8::SecretDocument> {
         let seed = self.to_seed().ok_or(pkcs8::KeyError::Invalid)?;
 
-        let seed_der = SeedString {
-            tag_mode: TagMode::Implicit,
-            tag_number: SEED_TAG_NUMBER,
-            value: OctetStringRef::new(seed.expose_bytes())?,
-        }
-        .to_der()?;
+        // Intermediate DER contains the seed: keep it in `Zeroizing`
+        // so this controlled copy wipes on drop (#83, M4). The final
+        // `SecretDocument` is the deliberate export.
+        let seed_der = Zeroizing::new(
+            SeedString {
+                tag_mode: TagMode::Implicit,
+                tag_number: SEED_TAG_NUMBER,
+                value: OctetStringRef::new(seed.expose_bytes())?,
+            }
+            .to_der()?,
+        );
 
-        let private_key = OctetStringRef::new(&seed_der)?;
+        let private_key = OctetStringRef::new(seed_der.as_slice())?;
         let private_key_info = pkcs8::PrivateKeyInfoRef::new(P::ALGORITHM_IDENTIFIER, private_key);
         pkcs8::SecretDocument::encode_msg(&private_key_info).map_err(pkcs8::Error::Asn1)
     }
@@ -190,13 +196,15 @@ where
         let mut reader = SliceReader::new(private_key_info_ref.private_key.as_bytes())?;
         let seed_string = SeedString::decode_implicit(&mut reader, SEED_TAG_NUMBER)?
             .ok_or(pkcs8::KeyError::Invalid)?;
-        let seed_bytes: [u8; 64] = seed_string
-            .value
-            .as_bytes()
-            .try_into()
-            .map_err(|_| pkcs8::KeyError::Invalid)?; // TODO(tarcieri): more specific error
+        let seed_bytes: Zeroizing<[u8; 64]> = Zeroizing::new(
+            seed_string
+                .value
+                .as_bytes()
+                .try_into()
+                .map_err(|_| pkcs8::KeyError::Invalid)?, // TODO(tarcieri): more specific error
+        );
         reader.finish()?;
 
-        Ok(Self::from_seed(Seed::from_bytes(seed_bytes)))
+        Ok(Self::from_seed(Seed::from_bytes(*seed_bytes)))
     }
 }

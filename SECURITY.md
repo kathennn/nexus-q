@@ -105,5 +105,9 @@ RustCrypto trait surface is retained for interoperability, so
 not wipe themselves. Calling them is a deliberate export of raw secret
 material; wrap results in `Zeroizing` immediately and wipe the
 original. The legacy expanded ML-KEM/ML-DSA key encodings are no
-longer public API. Wiping is best-effort and never guarantees physical
+longer public API and their byte types are crate-private, not
+nameable by callers; the remaining doc-hidden slice bridge is only
+for the trusted native backend and known-answer tests, carries no
+semver stability, and is not a private or supported import/export
+path. Wiping is best-effort and never guarantees physical
 erasure of copies made by moves, registers, or callees.

@@ -57,8 +57,6 @@ mod seed;
 mod signing;
 mod verifying;
 
-#[doc(hidden)]
-pub use crate::param::ExpandedSigningKeyBytes;
 pub use crate::{
     param::{EncodedSignature, EncodedVerifyingKey, MlDsaParams},
     seed::Seed,
@@ -294,7 +292,8 @@ mod test {
         assert!(vk == vk2);
 
         {
-            let sk_bytes = esk.to_expanded_for_trusted_backend();
+            let mut sk_bytes = alloc::vec![0u8; SigningKeySize::<P>::USIZE];
+            esk.write_expanded_for_trusted_backend(&mut sk_bytes);
             let sk2 = ExpandedSigningKey::<P>::from_expanded_for_trusted_backend(&sk_bytes);
             assert!(esk == &sk2);
 

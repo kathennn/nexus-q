@@ -33,8 +33,13 @@
   The legacy expanded-key encodings (`ExpandedKeyEncoding`,
   `from_expanded`/`to_expanded_bytes`, `to_expanded`, per-parameter
   expanded aliases, public `ExpandedSigningKeyBytes`) were removed
-  from the public API; a doc-hidden bridge remains for the trusted
-  native backend and known-answer tests, with no semver stability.
+  from the public API; the expanded byte types are crate-private and
+  not nameable by callers. A doc-hidden, slice-based bridge remains
+  only for the trusted native backend and known-answer tests, with no
+  semver stability and not presented as private or stable API.
+  Controlled secret temporaries (seed halves, expanded bridge copies,
+  PKCS#8 seed DER) are wiped best-effort; this never guarantees
+  physical erasure of copies made by moves, registers, or callees.
 
 ### Changed
 
