@@ -75,12 +75,14 @@ pub enum WrappedKeyMaterial {
     ///
     /// The vault never sees the raw private key for these; it stores
     /// only an opaque handle that the hardware backend understands.
-    HardwareHandle(#[serde(deserialize_with = "super::serde_helpers::deserialize_secret_vec")] Vec<u8>),
+    HardwareHandle(
+        #[serde(deserialize_with = "super::serde_helpers::deserialize_secret_vec")] Vec<u8>,
+    ),
 }
 
-/// Counts `wipe_before_release` invocations on the current thread so
-/// tests can verify the real `Drop` route runs the cleanup. Test
-/// builds only.
+// Counts `wipe_before_release` invocations on the current thread so
+// tests can verify the real `Drop` route runs the cleanup. Test
+// builds only.
 #[cfg(test)]
 thread_local! {
     static DROP_WIPE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -125,6 +127,7 @@ impl WrappedKeyMaterial {
     /// length so callers (and tests) can observe the wipe before the
     /// buffer is released. Best effort only: copies left behind by
     /// earlier reallocations, clones, or serialization are not reached.
+    #[cfg(test)]
     pub(crate) fn zeroize_in_place(&mut self) {
         let bytes = match self {
             Self::Symmetric(b) | Self::Asymmetric(b) | Self::HardwareHandle(b) => b,
@@ -137,7 +140,7 @@ impl WrappedKeyMaterial {
     /// Zeroizes the wrapped bytes and the allocation's spare capacity,
     /// then clears the buffer, preserving the variant. Used by key
     /// destruction before the allocation is released. Best effort
-    /// only; see [`Self::zeroize_in_place`].
+    /// only: copies elsewhere in memory are not reached.
     pub(crate) fn zeroize_and_clear(&mut self) {
         let bytes = match self {
             Self::Symmetric(b) | Self::Asymmetric(b) | Self::HardwareHandle(b) => b,

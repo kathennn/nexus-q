@@ -34,11 +34,11 @@ pub fn from_file(path: &Path) -> Result<Zeroizing<Vec<u8>>, CliError> {
     // so this is documented rather than enforced.
     let mut bytes = nexusq_core::vault::serde_helpers::read_sensitive_file(path, Some(64 * 1024))
         .map_err(|e| {
-            CliError::Io(format!(
-                "failed to read password file {}: {e}",
-                path.display()
-            ))
-        })?;
+        CliError::Io(format!(
+            "failed to read password file {}: {e}",
+            path.display()
+        ))
+    })?;
     strip_trailing_newline(&mut bytes);
     Ok(bytes)
 }

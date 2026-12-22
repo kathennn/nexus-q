@@ -30,10 +30,18 @@ pub enum CborError {
     Deserialize,
 }
 
-
 /// Cap on trusting an untrusted size hint for an initial allocation.
 /// Larger values grow incrementally as bytes actually arrive.
 const MAX_INITIAL_RESERVE: usize = 64 * 1024;
+
+fn wipe_vec(buf: &mut Vec<u8>) {
+    for byte in buf.iter_mut() {
+        byte.zeroize();
+    }
+    for slot in buf.spare_capacity_mut() {
+        slot.write(0);
+    }
+}
 
 /// Writer whose growth never uses `Vec` reallocation for secret bytes.
 ///
@@ -43,12 +51,6 @@ const MAX_INITIAL_RESERVE: usize = 64 * 1024;
 /// intact; it is still zeroized when this writer is dropped. This is
 /// best-effort zeroization: copies made inside serializers or other
 /// libraries are outside this writer's control.
-
-fn wipe_vec(buf: &mut Vec<u8>) {
-    for byte in buf.iter_mut() { byte.zeroize(); }
-    for slot in buf.spare_capacity_mut() { slot.write(0); }
-}
-
 pub struct ZeroizingWriter {
     buf: Vec<u8>,
     #[cfg(test)]
@@ -62,21 +64,33 @@ impl ZeroizingWriter {
         // in `ensure` is checked and fallible.
         let mut buf = Vec::new();
         let _ = buf.try_reserve_exact(capacity.min(MAX_INITIAL_RESERVE));
-        Self { buf, #[cfg(test)] last_wiped_old: Vec::new() }
+        Self {
+            buf,
+            #[cfg(test)]
+            last_wiped_old: Vec::new(),
+        }
     }
     fn ensure(&mut self, additional: usize) -> io::Result<()> {
-        let needed = self.buf.len().checked_add(additional)
+        let needed = self
+            .buf
+            .len()
+            .checked_add(additional)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "size overflow"))?;
-        if needed <= self.buf.capacity() { return Ok(()); }
+        if needed <= self.buf.capacity() {
+            return Ok(());
+        }
         let new_capacity = needed.max(self.buf.capacity().saturating_mul(2)).max(64);
         let mut new_buf = Vec::new();
-        new_buf.try_reserve_exact(new_capacity)
+        new_buf
+            .try_reserve_exact(new_capacity)
             .map_err(|_| io::Error::new(io::ErrorKind::OutOfMemory, "reserve failed"))?;
         new_buf.extend_from_slice(&self.buf);
         let mut old = std::mem::replace(&mut self.buf, new_buf);
         wipe_vec(&mut old);
         #[cfg(test)]
-        { self.last_wiped_old = old.clone(); }
+        {
+            self.last_wiped_old = old.clone();
+        }
         drop(old);
         Ok(())
     }
@@ -90,16 +104,23 @@ impl Write for ZeroizingWriter {
         self.buf.extend_from_slice(data);
         Ok(data.len())
     }
-    fn flush(&mut self) -> io::Result<()> { Ok(()) }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 impl Drop for ZeroizingWriter {
-    fn drop(&mut self) { self.buf.zeroize(); }
+    fn drop(&mut self) {
+        self.buf.zeroize();
+    }
 }
 
 /// Serializes into zeroizing memory. `capacity_hint` should be an upper
 /// estimate when known; growth remains safe (see [`ZeroizingWriter`]).
 /// Bytes are identical to [`to_vec`]: same serializer, same value.
-pub fn to_vec_zeroizing<T: Serialize>(value: &T, capacity_hint: usize) -> Result<Zeroizing<Vec<u8>>, CborError> {
+pub fn to_vec_zeroizing<T: Serialize>(
+    value: &T,
+    capacity_hint: usize,
+) -> Result<Zeroizing<Vec<u8>>, CborError> {
     let mut writer = ZeroizingWriter::with_capacity(capacity_hint);
     ciborium::into_writer(value, &mut writer).map_err(|_| CborError::Serialize)?;
     Ok(writer.into_zeroizing())
@@ -113,10 +134,11 @@ pub fn to_vec_zeroizing<T: Serialize>(value: &T, capacity_hint: usize) -> Result
 pub fn read_sensitive_file(path: &Path, max_len: Option<u64>) -> io::Result<Zeroizing<Vec<u8>>> {
     let mut file = File::open(path)?;
     let len = file.metadata()?.len();
-    if let Some(max) = max_len {
-        if len > max {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "sensitive file too large"));
-        }
+    if max_len.is_some_and(|max| len > max) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "sensitive file too large",
+        ));
     }
     let capacity = usize::try_from(len)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "file too large"))?;
@@ -157,7 +179,8 @@ fn next_capacity(current: usize, needed: usize) -> Result<usize, ()> {
 /// the hint claims to be, and reports failure instead of panicking.
 fn reserve_hinted(hint: usize) -> Result<Vec<u8>, ()> {
     let mut buf = Vec::new();
-    buf.try_reserve_exact(hint.min(MAX_INITIAL_RESERVE)).map_err(|_| ())?;
+    buf.try_reserve_exact(hint.min(MAX_INITIAL_RESERVE))
+        .map_err(|_| ())?;
     Ok(buf)
 }
 
@@ -170,7 +193,9 @@ fn reserve_hinted(hint: usize) -> Result<Vec<u8>, ()> {
 /// ciborium/serde may still make internal temporary copies; this
 /// helper cannot wipe copies inside those libraries. Best effort only.
 pub fn deserialize_zeroizing_vec<'de, D>(deserializer: D) -> Result<Zeroizing<Vec<u8>>, D::Error>
-where D: Deserializer<'de> {
+where
+    D: Deserializer<'de>,
+{
     struct V;
     impl<'de> Visitor<'de> for V {
         type Value = Zeroizing<Vec<u8>>;
@@ -179,17 +204,20 @@ where D: Deserializer<'de> {
         }
         fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Zeroizing<Vec<u8>>, A::Error> {
             let hint = seq.size_hint().unwrap_or(0);
-            let buf = reserve_hinted(hint)
-                .map_err(|_| serde::de::Error::custom("reserve failed"))?;
+            let buf =
+                reserve_hinted(hint).map_err(|_| serde::de::Error::custom("reserve failed"))?;
             let mut out = Zeroizing::new(buf);
             while let Some(byte) = seq.next_element::<u8>()? {
                 if out.len() == out.capacity() {
-                    let needed = out.len().checked_add(1)
+                    let needed = out
+                        .len()
+                        .checked_add(1)
                         .ok_or_else(|| serde::de::Error::custom("size overflow"))?;
                     let new_capacity = next_capacity(out.capacity(), needed)
                         .map_err(|_| serde::de::Error::custom("size overflow"))?;
                     let mut new_buf = Vec::new();
-                    new_buf.try_reserve_exact(new_capacity)
+                    new_buf
+                        .try_reserve_exact(new_capacity)
                         .map_err(|_| serde::de::Error::custom("reserve failed"))?;
                     new_buf.extend_from_slice(&out);
                     let mut old = std::mem::replace(&mut *out, new_buf);
@@ -209,7 +237,9 @@ where D: Deserializer<'de> {
 /// whose `Drop` zeroizes it (e.g. `WrappedKeyMaterial`); otherwise the
 /// final storage is not protected.
 pub fn deserialize_secret_vec<'de, D>(deserializer: D) -> Result<Vec<u8>, D::Error>
-where D: Deserializer<'de> {
+where
+    D: Deserializer<'de>,
+{
     let mut out = deserialize_zeroizing_vec(deserializer)?;
     Ok(std::mem::take(&mut *out))
 }
@@ -343,8 +373,14 @@ mod tests {
     #[test]
     fn to_vec_zeroizing_matches_to_vec_golden() {
         let value = vec!["alpha".to_string(), "beta".to_string()];
-        assert_eq!(to_vec_zeroizing(&value, 0).unwrap().as_slice(), to_vec(&value).unwrap().as_slice());
-        assert_eq!(to_vec_zeroizing(&value, 4096).unwrap().as_slice(), to_vec(&value).unwrap().as_slice());
+        assert_eq!(
+            to_vec_zeroizing(&value, 0).unwrap().as_slice(),
+            to_vec(&value).unwrap().as_slice()
+        );
+        assert_eq!(
+            to_vec_zeroizing(&value, 4096).unwrap().as_slice(),
+            to_vec(&value).unwrap().as_slice()
+        );
     }
 
     #[test]
@@ -352,7 +388,10 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("secret.bin");
         std::fs::write(&path, [0x5Au8; 128]).unwrap();
-        assert_eq!(read_sensitive_file(&path, None).unwrap().as_slice(), &[0x5Au8; 128]);
+        assert_eq!(
+            read_sensitive_file(&path, None).unwrap().as_slice(),
+            &[0x5Au8; 128]
+        );
         assert!(read_sensitive_file(&path, Some(64)).is_err());
     }
 
@@ -364,12 +403,22 @@ mod tests {
 
     #[test]
     fn zeroizing_deserialize_preserves_wire_bytes() {
-        let value = SecretBytes { material: vec![0xA5; 300] };
+        let value = SecretBytes {
+            material: vec![0xA5; 300],
+        };
         let bytes = to_vec(&value).unwrap();
         // Same bytes as a plain Vec<u8> field would produce.
         #[derive(serde::Serialize)]
-        struct Plain { material: Vec<u8> }
-        assert_eq!(bytes, to_vec(&Plain { material: vec![0xA5; 300] }).unwrap());
+        struct Plain {
+            material: Vec<u8>,
+        }
+        assert_eq!(
+            bytes,
+            to_vec(&Plain {
+                material: vec![0xA5; 300]
+            })
+            .unwrap()
+        );
         let back: SecretBytes = from_slice(&bytes).unwrap();
         assert_eq!(back, value);
     }
@@ -386,7 +435,9 @@ mod tests {
 
     #[test]
     fn zeroizing_deserialize_partial_parse_errors() {
-        let value = SecretBytes { material: vec![0xA5; 300] };
+        let value = SecretBytes {
+            material: vec![0xA5; 300],
+        };
         let bytes = to_vec(&value).unwrap();
         let truncated = &bytes[..bytes.len() / 2];
         let res: Result<SecretBytes, _> = from_slice(truncated);

@@ -223,7 +223,8 @@ pub fn encrypt_file_with_key_and_cipher_controlled(
         0,
         total,
     ));
-    let plaintext = super::serde_helpers::read_sensitive_file(input, None).map_err(EnvelopeError::Io)?;
+    let plaintext =
+        super::serde_helpers::read_sensitive_file(input, None).map_err(EnvelopeError::Io)?;
     if plaintext.len() as u64 != total {
         return Err(EnvelopeError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidData,

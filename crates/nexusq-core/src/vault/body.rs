@@ -37,7 +37,10 @@ impl AuditKeyEpoch {
     pub(crate) fn new(id: [u8; 16], mut key: [u8; 32]) -> Self {
         let material = key.to_vec();
         key.zeroize();
-        Self { id, key: Zeroizing::new(material) }
+        Self {
+            id,
+            key: Zeroizing::new(material),
+        }
     }
 
     pub(crate) fn id(&self) -> &[u8; 16] {
