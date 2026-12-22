@@ -28,6 +28,7 @@ use crate::policy::PolicySet;
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditKeyEpoch {
     id: [u8; 16],
+    #[serde(deserialize_with = "super::serde_helpers::deserialize_zeroizing_vec")]
     key: Vec<u8>,
 }
 

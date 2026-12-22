@@ -65,17 +65,17 @@ pub enum WrappedKeyMaterial {
     ///
     /// Fixed length for the algorithms NEXUS-Q supports; the vault
     /// checks it against the algorithm's `secret_key_len`.
-    Symmetric(Vec<u8>),
+    Symmetric(#[serde(deserialize_with = "super::serde_helpers::deserialize_zeroizing_vec")] Vec<u8>),
 
     /// Private key material for an asymmetric algorithm (Ed25519,
     /// ML-KEM, and later ML-DSA).
-    Asymmetric(Vec<u8>),
+    Asymmetric(#[serde(deserialize_with = "super::serde_helpers::deserialize_zeroizing_vec")] Vec<u8>),
 
     /// Reference to a key that lives in hardware (TPM, HSM, SE).
     ///
     /// The vault never sees the raw private key for these; it stores
     /// only an opaque handle that the hardware backend understands.
-    HardwareHandle(Vec<u8>),
+    HardwareHandle(#[serde(deserialize_with = "super::serde_helpers::deserialize_zeroizing_vec")] Vec<u8>),
 }
 
 impl WrappedKeyMaterial {

@@ -215,7 +215,7 @@ pub fn export(
     // makes the backup self-contained: import can safely re-wrap them
     // again under the newly created vault KEK.
     let backup_body = session.clone_body_rewrapped(backup_kek.as_ref(), VaultCipher::Aes256Gcm)?;
-    let body_bytes = Zeroizing::new(serde_helpers::to_vec(&backup_body)?);
+    let body_bytes = serde_helpers::to_vec_zeroizing(&backup_body, 8192)?;
     let header_bytes = serde_helpers::to_vec(&header)?;
 
     // Encrypt with the header as AAD.
@@ -261,7 +261,7 @@ pub fn export_controlled(
         .clone_body_rewrapped(backup_kek.as_ref(), VaultCipher::Aes256Gcm)
         .map_err(BackupError::from)?;
     let body_bytes =
-        Zeroizing::new(serde_helpers::to_vec(&backup_body).map_err(BackupError::from)?);
+        serde_helpers::to_vec_zeroizing(&backup_body, 8192).map_err(BackupError::from)?;
     let header_bytes = serde_helpers::to_vec(&header).map_err(BackupError::from)?;
     control
         .check_cancelled()

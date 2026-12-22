@@ -11,6 +11,7 @@
 //! Passing the password on the command line is not supported: it
 //! lands in shell history and process listings.
 
+#[cfg(test)]
 use std::fs;
 use std::path::Path;
 
@@ -27,12 +28,17 @@ use zeroize::Zeroizing;
 ///
 /// Returns [`CliError::Io`] if the file cannot be read.
 pub fn from_file(path: &Path) -> Result<Zeroizing<Vec<u8>>, CliError> {
-    let mut bytes = Zeroizing::new(fs::read(path).map_err(|e| {
-        CliError::Io(format!(
-            "failed to read password file {}: {e}",
-            path.display()
-        ))
-    })?);
+    // Controlled read into pre-sized zeroizing memory, capped at 64 KiB.
+    // Permissions are the operator's responsibility (use 0600 on Unix);
+    // rejecting group/world-readable files would break existing scripts,
+    // so this is documented rather than enforced.
+    let mut bytes = nexusq_core::vault::serde_helpers::read_sensitive_file(path, Some(64 * 1024))
+        .map_err(|e| {
+            CliError::Io(format!(
+                "failed to read password file {}: {e}",
+                path.display()
+            ))
+        })?;
     strip_trailing_newline(&mut bytes);
     Ok(bytes)
 }
@@ -161,5 +167,13 @@ mod tests {
         let missing = dir.path().join("nope.txt");
         let err = from_file(&missing).unwrap_err();
         assert!(matches!(err, CliError::Io(_)));
+    }
+
+    #[test]
+    fn from_file_rejects_oversized_password_file() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("pw.txt");
+        fs::write(&path, vec![b'x'; 64 * 1024 + 1]).unwrap();
+        assert!(from_file(&path).is_err());
     }
 }
