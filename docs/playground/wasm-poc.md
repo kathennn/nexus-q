@@ -167,12 +167,21 @@ plaintext do.
 
 `site/playground/pkg/build-info.json` records, under `producer`, the commit
 and workflow run that produced the committed package. Its
-`binary_input_digest_sha256` covers only `Cargo.toml`, `Cargo.lock`, and the
-`nexusq-core`, `nexusq-ml-dsa`, `nexusq-ml-kem`, and `nexusq-wasm` crates:
-the inputs that determine the generated package and that existed at the
-producer commit. The provenance script, workflow, and manifest itself are
-listed separately as verification files and excluded from that digest, so
-later verification metadata is not attributed to the producer run.
+`binary_input_digest_sha256` covers `Cargo.toml`, `Cargo.lock`, and the
+`nexusq-core`, `nexusq-ml-dsa`, `nexusq-ml-kem`, and `nexusq-wasm` crates,
+plus the effective generation parameters recorded under
+`generation_parameters`: runner image, build-affecting action refs, the
+pinned Rust, wasm-pack and Binaryen versions including the Binaryen archive
+SHA-256 and download URL, generate-job environment, the exact wasm-pack
+build commands, the pinned tools/build flags, and the documented local
+build script. Those parameters are extracted from the workflow's `generate`
+job by the provenance script and must agree with its pinned constants, so
+changing the toolchain, Binaryen, runner, or generation configuration in
+the workflow alone (or in the script alone) makes the committed package
+stale and fails validation until it is regenerated manually. Unrelated
+workflow edits (validation, bundle, npm, summaries) do not stale the
+package. The provenance script and manifest itself are listed separately as
+verification files and excluded from the digest.
 
 The manifest also records the pinned Rust, wasm-pack, wasm-bindgen, and
 Binaryen wasm-opt versions and flags, the effective build command (with
@@ -214,7 +223,10 @@ Generation and validation are deliberately separated:
   smoke tests. A freshness failure does not block generation or hide the
   rebuilt artifact; the job summary prints the producer commit, workflow
   run ID, and artifact ID needed to update the manifest, and the job still
-  fails at the end so a stale package is never silently accepted.
+  fails at the end so a stale package is never silently accepted. The
+  committed package is uploaded as a preview/release artifact only when
+  freshness passed; a stale committed package is never distributed, while
+  the rebuilt artifact is always kept.
 
 To regenerate after changing a relevant input: dispatch the
 *NEXUS-Q Playground WASM* workflow on the branch, download the
@@ -270,7 +282,7 @@ sha256sum --check --strict SHA256SUMS
 for file in nexusq-wasm-4.2.0-*.tar.gz artifact-manifest.json SHA256SUMS; do
   gh attestation verify "$file" \
     --repo lecodev-26/nexus-q \
-    --signer-workflow lecodev-26/nexus-q/.github/workflows/playground-wasm.yml \
+    --signer-workflow lecodev-26/nexus-q/.github/workflows/playground-wasm-attest.yml \
     --source-ref refs/heads/main
 done
 ```
@@ -293,10 +305,17 @@ freshness/provenance check, native tests, browser tests, bundler smoke test,
 and MIME/CSP smoke test pass. It then verifies the manifest, external and
 internal checksum coverage, archive members, package hashes against
 `build-info.json`, and provenance fields, and rejects a deliberately
-tampered copy. Attestation is a separate `attest` job that runs only for a
-manual dispatch on `refs/heads/main`: it is the only job granted
-`id-token: write` and `attestations: write`, creates GitHub attestations
-for the archive, manifest, and external `SHA256SUMS`, and verifies them
-with the signer workflow and source ref. A manual dispatch from any other
-branch — trusted or not — can generate and bundle, but its token never
-receives attestation permissions and no attestation is created.
+tampered copy. Attestation lives in a separate workflow,
+`.github/workflows/playground-wasm-attest.yml`, triggered by `workflow_run`
+after the generation workflow completes. GitHub always executes a
+`workflow_run` workflow from its definition on the default branch (`main`),
+never from the branch that produced the bundle, so a branch cannot modify
+the attestation conditions or grant itself permissions. That workflow is
+the only place granted `id-token: write` and `attestations: write`, and it
+attests only when the triggering run was a successful manual dispatch on
+`main` in this repository; it downloads the bundle from that exact run,
+creates GitHub attestations for the archive, manifest, and external
+`SHA256SUMS`, and verifies them with the signer workflow and source ref.
+A manual dispatch from any other branch — trusted or not — can generate
+and bundle, but no attestation is created. The attestation workflow takes
+effect once it is on `main`.

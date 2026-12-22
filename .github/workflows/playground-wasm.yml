@@ -21,6 +21,7 @@ on:
       - 'tests/wasm-browser/**'
       - 'vercel.json'
       - '.github/workflows/playground-wasm.yml'
+      - '.github/workflows/playground-wasm-attest.yml'
   push:
     branches: [main]
     paths:
@@ -40,6 +41,7 @@ on:
       - 'tests/wasm-browser/**'
       - 'vercel.json'
       - '.github/workflows/playground-wasm.yml'
+      - '.github/workflows/playground-wasm-attest.yml'
 
 permissions:
   contents: read
@@ -187,7 +189,10 @@ jobs:
           grep -q 'sealed_seal' "$RUNNER_TEMP/pkg-bundler/nexusq_wasm.d.ts"
       - name: Smoke-test WASM MIME type and declared CSP
         run: python3 scripts/wasm-http-smoke.py
+      # Never distribute the committed package when freshness failed: it is
+      # stale by definition. The rebuilt artifact above is always kept.
       - name: Upload browser package for preview and release
+        if: steps.freshness.outcome == 'success'
         uses: actions/upload-artifact@v7
         with:
           name: nexusq-playground-wasm
@@ -262,49 +267,15 @@ jobs:
             echo "- Source ref: \`$GITHUB_REF\`"
             echo "- Actions artifact: \`nexusq-wasm-4.2.0-$GITHUB_SHA\`"
             echo "- This is not a GitHub Release, tag, npm package, or crates.io publication."
-            echo "- Attestations are created only by the attest job, which runs"
-            echo "  exclusively for manual dispatches on refs/heads/main."
+            echo "- Attestations are created only by the separate"
+            echo "  playground-wasm-attest.yml workflow (workflow_run, definition"
+            echo "  always taken from main), exclusively after a successful"
+            echo "  manual dispatch on refs/heads/main."
             echo
             echo '```text'
             cat "$RUNNER_TEMP/wasm-dist/SHA256SUMS"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-
-  attest:
-    name: Attest WASM artifact bundle (manual dispatch on main only)
-    # Attestation credentials exist only in this job and only for the
-    # trusted main ref; a manual dispatch from any other branch can
-    # generate and bundle, but can never attest.
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
-    needs: artifacts
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      contents: read
-      id-token: write
-      attestations: write
-    steps:
-      - uses: actions/download-artifact@v8
-        with:
-          name: nexusq-wasm-4.2.0-${{ github.sha }}
-          path: ${{ runner.temp }}/wasm-dist
-      - name: Attest WASM artifact bundle
-        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
-        with:
-          subject-path: |
-            ${{ runner.temp }}/wasm-dist/*.tar.gz
-            ${{ runner.temp }}/wasm-dist/artifact-manifest.json
-            ${{ runner.temp }}/wasm-dist/SHA256SUMS
-      - name: Verify GitHub artifact attestations
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          for file in "$RUNNER_TEMP"/wasm-dist/*; do
-            gh attestation verify "$file" \
-              --repo "$GITHUB_REPOSITORY" \
-              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/playground-wasm.yml" \
-              --source-ref "$GITHUB_REF"
-          done
 
   npm-package:
     name: Assemble and verify independent @nexusq/wasm npm package (dry-run only)

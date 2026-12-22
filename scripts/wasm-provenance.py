@@ -2,8 +2,12 @@
 """Generate and verify provenance for the committed Playground WASM package.
 
 The manifest binds the committed package files to the exact relevant source
-inputs (by content digest), the lockfile, the pinned toolchain and the build
-flags.
+inputs (by content digest), the lockfile, the pinned toolchain, the build
+flags and the effective generation parameters extracted from the workflow's
+generate job (runner image, action refs, Rust/wasm-pack/Binaryen pins
+including the Binaryen archive SHA-256, environment and build commands).
+Changing any of those changes the digest, so a package generated under
+different parameters is detected as stale without rebuilding.
 
 Two check modes exist:
 
@@ -48,12 +52,20 @@ BINARY_INPUT_PATHS = [
     "crates/nexusq-ml-kem",
     "crates/nexusq-wasm",
 ]
-# Verification/provenance files were added after the producer run. They are
-# listed for separation only and are deliberately excluded from the digest.
+# Verification files are listed for separation only and are deliberately
+# excluded from the digest. The workflow file is NOT in this list: the
+# effective generation parameters of its generate job are extracted and
+# bound into the digest (see generation_parameters), while unrelated
+# workflow edits (validation, bundle, npm, summaries) do not stale the
+# package.
 VERIFICATION_FILES = [
     "scripts/wasm-provenance.py",
-    ".github/workflows/playground-wasm.yml",
     "site/playground/pkg/build-info.json",
+]
+WORKFLOW_PATH = ".github/workflows/playground-wasm.yml"
+# Documented local generation route; its contents can alter the package.
+GENERATION_FILES = [
+    "scripts/build-playground-wasm.sh",
 ]
 BUILD_FLAGS = [
     "wasm-pack",
@@ -73,6 +85,8 @@ TOOLS = {
     "wasm_pack": "0.13.1",
     "wasm_bindgen": "0.2.129",
     "wasm_opt": "124",
+    "binaryen_archive_sha256":
+        "0290c3779fedf592b8da0ded3032ff55c41a2b7bfa2d6bf7b7bac6f0e6e28963",
     "wasm_opt_flags": [
         "-Os",
         "--enable-bulk-memory",
@@ -103,6 +117,94 @@ def input_files() -> list[Path]:
     return files
 
 
+def generate_job_block() -> str:
+    """Return the generate job definition from the workflow file."""
+    text = (ROOT / WORKFLOW_PATH).read_text(encoding="utf-8")
+    lines = text.splitlines()
+    start = None
+    for index, line in enumerate(lines):
+        if line == "  generate:":
+            start = index
+            break
+    if start is None:
+        raise SystemExit(f"generate job not found in {WORKFLOW_PATH}")
+    end = len(lines)
+    for index in range(start + 1, len(lines)):
+        if re.match(r"^  [A-Za-z0-9_-]+:\s*$", lines[index]):
+            end = index
+            break
+    return "\n".join(lines[start:end])
+
+
+def _extract(pattern: str, block: str, what: str) -> str:
+    match = re.search(pattern, block, re.MULTILINE)
+    if not match:
+        raise SystemExit(
+            f"cannot extract {what} from generate job in {WORKFLOW_PATH}; "
+            "generation parameters are not bound")
+    return match.group(1)
+
+
+def generation_parameters() -> dict:
+    """Effective generation parameters, extracted from the workflow.
+
+    Anything that can alter the binary or its reproducibility is bound:
+    runner image, action refs used by the generate job, the pinned Rust,
+    wasm-pack and Binaryen versions (including the Binaryen archive
+    SHA-256 and download URL), job/step environment, the exact wasm-pack
+    build commands, the pinned tools/build flags recorded in the manifest,
+    and the documented local build script. Extracted pins must agree with
+    TOOLS, so editing only the workflow or only this script fails closed.
+    """
+    block = generate_job_block()
+    params = {
+        "runner": _extract(r"^    runs-on:\s*(\S+)\s*$", block,
+                           "runner image"),
+        # Only actions that can affect the build environment; artifact
+        # upload steps cannot alter the binary and are excluded.
+        "action_refs": [ref for ref in re.findall(
+            r"^\s*(?:-\s*)?uses:\s*(\S+)", block, re.MULTILINE)
+            if not ref.startswith("actions/upload-artifact@")],
+        "rust_toolchain": _extract(
+            r"dtolnay/rust-toolchain@([0-9][^\s]*)", block, "Rust pin"),
+        "wasm_pack_install": _extract(
+            r"cargo install wasm-pack --version '=?([^']+)'", block,
+            "wasm-pack pin"),
+        "binaryen_archive_sha256": _extract(
+            r"BINARYEN_SHA256:\s*([0-9a-f]{64})", block,
+            "Binaryen archive SHA-256"),
+        "binaryen_download_url": _extract(
+            r"(https://github\.com/WebAssembly/binaryen/releases/download/\S+)",
+            block, "Binaryen download URL"),
+        "environment": sorted(re.findall(
+            r"^\s+([A-Z][A-Z0-9_]*):\s*(\S.*)$", block, re.MULTILINE)),
+        "build_commands": sorted(
+            " ".join(line.split()) for line in block.splitlines()
+            if "wasm-pack build crates/nexusq-wasm" in line
+            and "--target web" in line),
+        "tools": TOOLS,
+        "build_flags": BUILD_FLAGS,
+        "generation_files": {
+            relative: sha256_file(ROOT / relative)
+            for relative in GENERATION_FILES
+        },
+    }
+    if params["rust_toolchain"] != TOOLS["rust"]:
+        raise SystemExit("workflow Rust pin does not match manifest tools")
+    if params["wasm_pack_install"] != TOOLS["wasm_pack"]:
+        raise SystemExit("workflow wasm-pack pin does not match manifest tools")
+    if params["binaryen_archive_sha256"] != TOOLS["binaryen_archive_sha256"]:
+        raise SystemExit(
+            "workflow Binaryen archive SHA-256 does not match manifest tools")
+    if f"version_{TOOLS['wasm_opt']}" not in params["binaryen_download_url"]:
+        raise SystemExit("workflow Binaryen version does not match manifest tools")
+    if not params["build_commands"]:
+        raise SystemExit("no web wasm-pack build command in generate job")
+    # Environment tuples become lists for a stable JSON representation.
+    params["environment"] = [list(pair) for pair in params["environment"]]
+    return params
+
+
 def input_digest() -> str:
     digest = hashlib.sha256()
     for path in input_files():
@@ -111,6 +213,10 @@ def input_digest() -> str:
         digest.update(b"\0")
         digest.update(sha256_file(path).encode())
         digest.update(b"\n")
+    digest.update(b"generation_parameters\0")
+    digest.update(json.dumps(generation_parameters(), sort_keys=True,
+                             separators=(",", ":")).encode())
+    digest.update(b"\n")
     return digest.hexdigest()
 
 
@@ -150,6 +256,7 @@ def build_manifest(pkg: Path, source_commit: str, source_run_id: str,
         "cargo_lock_sha256": sha256_file(ROOT / "Cargo.lock"),
         "tools": TOOLS,
         "build_flags": BUILD_FLAGS,
+        "generation_parameters": generation_parameters(),
         "files": package_entries(pkg),
     }
 
@@ -200,6 +307,10 @@ def check(args: argparse.Namespace) -> None:
         fail("manifest binary input paths do not match the verifier")
     if manifest.get("verification_files_excluded_from_digest") != VERIFICATION_FILES:
         fail("manifest verification-file separation does not match the verifier")
+    if manifest.get("generation_parameters") != generation_parameters():
+        fail_stale("generation parameters changed (toolchain, Binaryen, "
+                   "runner, workflow generate job or build script); "
+                   "regenerate package and manifest")
     if manifest.get("binary_input_digest_sha256") != input_digest():
         fail_stale("binary inputs changed; regenerate package and manifest")
     if manifest.get("cargo_lock_sha256") != sha256_file(ROOT / "Cargo.lock"):
