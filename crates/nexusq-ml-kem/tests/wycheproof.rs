@@ -133,7 +133,7 @@ macro_rules! mlkem_test {
 }
 
 macro_rules! mlkem_keygen_seed_test {
-    ($name:ident, $json_file:expr, $kem:ident) => {
+    ($name:ident, $json_file:expr, $kem:ident, $dk_len:expr) => {
         #[test]
         fn $name() {
             let tests = load_json_file!($json_file);
@@ -152,7 +152,16 @@ macro_rules! mlkem_keygen_seed_test {
                         &test.result
                     );
                     let test_seed = decode_expected_hex(&test.seed, "seed");
-                    let test_dk = decode_expected_hex(&test.dk, "dk");
+                    // Expanded decapsulation-key length is parameter-set
+                    // specific (1632/2400/3168); decode explicitly instead
+                    // of relying on ArraySize inference from later uses.
+                    let test_dk: Vec<u8> = hex::decode(
+                        test.dk
+                            .as_deref()
+                            .unwrap_or_else(|| panic!("missing field: dk")),
+                    )
+                    .unwrap_or_else(|e| panic!("invalid hex for field 'dk': {e}"));
+                    assert_eq!(test_dk.len(), $dk_len, "incorrect length field: dk");
 
                     let (dk, ek) = $kem::from_seed(&test_seed);
 
@@ -274,17 +283,20 @@ mlkem_test!(
 mlkem_keygen_seed_test!(
     mlkem_512_keygen_seed_test,
     "mlkem_512_keygen_seed_test.json",
-    MlKem512
+    MlKem512,
+    1632
 );
 mlkem_keygen_seed_test!(
     mlkem_768_keygen_seed_test,
     "mlkem_768_keygen_seed_test.json",
-    MlKem768
+    MlKem768,
+    2400
 );
 mlkem_keygen_seed_test!(
     mlkem_1024_keygen_seed_test,
     "mlkem_1024_keygen_seed_test.json",
-    MlKem1024
+    MlKem1024,
+    3168
 );
 
 mlkem_decaps_test!(
