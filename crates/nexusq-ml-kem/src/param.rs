@@ -202,7 +202,6 @@ pub trait KemParams: PkeParams {
     );
 }
 
-pub(crate) type DecapsulationKeySize<P> = <P as KemParams>::DecapsulationKeySize;
 pub(crate) type EncapsulationKeySize<P> = <P as PkeParams>::EncryptionKeySize;
 
 /// Serialized decapsulation key after having been expanded from a [`Seed`].
