@@ -78,6 +78,14 @@ pub enum WrappedKeyMaterial {
     HardwareHandle(#[serde(deserialize_with = "super::serde_helpers::deserialize_secret_vec")] Vec<u8>),
 }
 
+/// Counts `wipe_before_release` invocations on the current thread so
+/// tests can verify the real `Drop` route runs the cleanup. Test
+/// builds only.
+#[cfg(test)]
+thread_local! {
+    static DROP_WIPE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl WrappedKeyMaterial {
     /// Returns the wrapped bytes, whatever the variant.
     #[must_use]
@@ -146,6 +154,12 @@ impl WrappedKeyMaterial {
     /// inspected soundly. Leaves the length at the full capacity,
     /// all zero; `Drop` clears it afterwards.
     fn wipe_before_release(&mut self) {
+        // Test-only instrumentation: lets a test prove the real
+        // `Drop` destructor invokes this cleanup, without inspecting
+        // memory after the allocation is released. Compiled out of
+        // non-test builds; no production behaviour changes.
+        #[cfg(test)]
+        DROP_WIPE_CALLS.with(|calls| calls.set(calls.get() + 1));
         let bytes = match self {
             Self::Symmetric(b) | Self::Asymmetric(b) | Self::HardwareHandle(b) => b,
         };
@@ -606,7 +620,7 @@ mod tests {
     fn wipe_entire_allocation_covers_initialized_bytes_and_spare_capacity() {
         // Helper-level evidence only: this exercises
         // `wipe_entire_allocation` directly, not the `Drop` route
-        // (see `drop_cleanup_route_wipes_final_buffer` for that).
+        // (see `real_drop_invokes_wipe_before_release` for that).
         // Fill both the initialized material
         // and the spare capacity with the canary, as remnants of an
         // earlier, longer secret would leave them.
@@ -628,27 +642,32 @@ mod tests {
     }
 
     #[test]
-    fn drop_cleanup_route_wipes_final_buffer() {
-        // Verifies the real cleanup route `Drop` delegates to
-        // (`wipe_before_release`) on an actual `WrappedKeyMaterial`
-        // final buffer, including spare capacity. The wipe is
-        // observed before release because inspecting the allocation
-        // after a real drop would be unsound.
+    fn real_drop_invokes_wipe_before_release() {
+        // Verifies the real destructor route: dropping an actual
+        // `WrappedKeyMaterial` (with canary in both the initialized
+        // material and the spare capacity) must invoke
+        // `wipe_before_release` exactly once. The allocation is never
+        // inspected after release, which would be unsound; instead
+        // test-only instrumentation counts the cleanup invocation.
+        // Combined with
+        // `wipe_entire_allocation_covers_initialized_bytes_and_spare_capacity`,
+        // which proves that cleanup zeroes initialized bytes and
+        // spare capacity, this shows the final buffer is wiped by
+        // `Drop` before it is freed.
         let mut bytes = Vec::with_capacity(128);
         bytes.extend_from_slice(&[CANARY; 32]);
         for slot in bytes.spare_capacity_mut() {
             slot.write(CANARY);
         }
-        let capacity = bytes.capacity();
-        assert!(capacity >= 128);
-        let mut material = WrappedKeyMaterial::Symmetric(bytes);
+        assert!(bytes.capacity() >= 128);
+        let material = WrappedKeyMaterial::Symmetric(bytes);
         assert_eq!(material.len(), 32);
 
-        material.wipe_before_release();
+        let before = DROP_WIPE_CALLS.with(|calls| calls.get());
+        drop(material);
+        let after = DROP_WIPE_CALLS.with(|calls| calls.get());
 
-        // Former spare capacity is now observable and zero.
-        assert_eq!(material.bytes().len(), capacity);
-        assert!(material.bytes().iter().all(|b| *b == 0));
+        assert_eq!(after, before + 1);
     }
 
     #[test]

@@ -126,11 +126,23 @@ pub fn read_sensitive_file(path: &Path, max_len: Option<u64>) -> io::Result<Zero
     buf.resize(capacity, 0);
     let mut out = Zeroizing::new(buf);
     file.read_exact(&mut out)?;
-    let mut extra = [0u8; 1];
-    if file.read(&mut extra)? != 0 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "file grew while reading"));
+    // The probe byte can hold sensitive file content when the file
+    // grew during the read, so it lives in zeroizing storage and is
+    // explicitly wiped before every return below, including the
+    // read-error path (`Zeroizing` drop is only a backstop).
+    let mut extra = Zeroizing::new([0u8; 1]);
+    let probe = file.read(&mut *extra);
+    for byte in extra.iter_mut() {
+        byte.zeroize();
     }
-    Ok(out)
+    match probe {
+        Ok(0) => Ok(out),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "file grew while reading",
+        )),
+        Err(err) => Err(err),
+    }
 }
 
 /// Next capacity when growing a secret buffer to hold at least
