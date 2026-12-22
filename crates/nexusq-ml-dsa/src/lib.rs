@@ -53,11 +53,15 @@ mod hint;
 mod ntt;
 mod param;
 mod sampling;
+mod seed;
 mod signing;
 mod verifying;
 
+#[doc(hidden)]
+pub use crate::param::ExpandedSigningKeyBytes;
 pub use crate::{
-    param::{EncodedSignature, EncodedVerifyingKey, ExpandedSigningKeyBytes, MlDsaParams},
+    param::{EncodedSignature, EncodedVerifyingKey, MlDsaParams},
+    seed::Seed,
     signing::{ExpandedSigningKey, SigningKey},
     verifying::VerifyingKey,
 };
@@ -87,10 +91,6 @@ pub type B32 = Array<u8, U32>;
 
 /// A 64-byte array, defined here for brevity because it is used several times
 pub(crate) type B64 = Array<u8, U64>;
-
-/// ML-DSA seeds are signing (private) keys, which are consistently 32-bytes across all security
-/// levels, and are the preferred serialization for representing such keys.
-pub type Seed = B32;
 
 /// An ML-DSA signature
 #[derive(Clone, Debug, PartialEq)]
@@ -282,9 +282,9 @@ mod test {
     where
         P: MlDsaParams + PartialEq,
     {
-        let seed = Array::default();
+        let seed = Seed::from_bytes([0u8; 32]);
         let ssk = SigningKey::from_seed(&seed);
-        assert_eq!(ssk.to_seed(), seed);
+        assert_eq!(ssk.to_seed().expose_bytes(), seed.expose_bytes());
 
         let esk = ssk.expanded_key();
         let vk = ssk.verifying_key();
@@ -293,10 +293,9 @@ mod test {
         let vk2 = VerifyingKey::<P>::decode(&vk_bytes);
         assert!(vk == vk2);
 
-        #[allow(deprecated)]
         {
-            let sk_bytes = esk.to_expanded();
-            let sk2 = ExpandedSigningKey::<P>::from_expanded(&sk_bytes);
+            let sk_bytes = esk.to_expanded_for_trusted_backend();
+            let sk2 = ExpandedSigningKey::<P>::from_expanded_for_trusted_backend(&sk_bytes);
             assert!(esk == &sk2);
 
             let M = b"Hello world";
@@ -319,7 +318,7 @@ mod test {
     where
         P: MlDsaParams + PartialEq,
     {
-        let ssk = SigningKey::<P>::from_seed(&Array::default());
+        let ssk = SigningKey::<P>::from_seed(&Seed::from_bytes([0u8; 32]));
         let esk = ssk.expanded_key();
         let vk = ssk.verifying_key();
         let vk_derived = esk.verifying_key();
@@ -338,7 +337,7 @@ mod test {
     where
         P: MlDsaParams,
     {
-        let ssk = SigningKey::<P>::from_seed(&Array::default());
+        let ssk = SigningKey::<P>::from_seed(&Seed::from_bytes([0u8; 32]));
         let esk = ssk.expanded_key();
         let vk = ssk.verifying_key();
 
@@ -362,7 +361,7 @@ mod test {
         where
             P: MlDsaParams,
         {
-            let ssk = SigningKey::<P>::from_seed(&Array::default());
+            let ssk = SigningKey::<P>::from_seed(&Seed::from_bytes([0u8; 32]));
             let esk = ssk.expanded_key();
             let vk = ssk.verifying_key();
 
@@ -384,7 +383,7 @@ mod test {
         where
             P: MlDsaParams,
         {
-            let ssk = SigningKey::<P>::from_seed(&Array::default());
+            let ssk = SigningKey::<P>::from_seed(&Seed::from_bytes([0u8; 32]));
             let esk = ssk.expanded_key();
             let vk = ssk.verifying_key();
 
@@ -406,7 +405,7 @@ mod test {
         where
             P: MlDsaParams,
         {
-            let ssk = SigningKey::<P>::from_seed(&Array::default());
+            let ssk = SigningKey::<P>::from_seed(&Seed::from_bytes([0u8; 32]));
             let esk = ssk.expanded_key();
             let vk = ssk.verifying_key();
 
@@ -428,7 +427,7 @@ mod test {
         where
             P: MlDsaParams,
         {
-            let seed = Seed::default();
+            let seed = Seed::from_bytes([0u8; 32]);
             let ssk = SigningKey::<P>::from_seed(&seed);
             let sk1 = ExpandedSigningKey::<P>::from_seed(&seed);
             assert_eq!(ssk.expanded_key(), &sk1);
@@ -441,12 +440,13 @@ mod test {
     #[test]
     fn to_seed_returns_correct_seed() {
         fn test_to_seed<P: MlDsaParams>() {
-            let seed = Array([
+            let seed_bytes = [
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
                 24, 25, 26, 27, 28, 29, 30, 31, 32,
-            ]);
+            ];
+            let seed = Seed::from_bytes(seed_bytes);
             let kp = SigningKey::<P>::from_seed(&seed);
-            assert_eq!(kp.to_seed(), seed);
+            assert_eq!(kp.to_seed().expose_bytes(), &seed_bytes);
         }
         test_to_seed::<MlDsa44>();
         test_to_seed::<MlDsa65>();
@@ -456,7 +456,7 @@ mod test {
     #[test]
     fn verification_rejects_invalid_signature() {
         fn test_invalid_sig<P: MlDsaParams>() {
-            let kp = SigningKey::<P>::from_seed(&Array::default());
+            let kp = SigningKey::<P>::from_seed(&Seed::from_bytes([0u8; 32]));
             let vk = kp.verifying_key();
 
             let msg = b"Hello world";
@@ -474,7 +474,7 @@ mod test {
     #[test]
     fn verification_rejects_wrong_message() {
         fn test_wrong_msg<P: MlDsaParams>() {
-            let kp = SigningKey::<P>::from_seed(&Array::default());
+            let kp = SigningKey::<P>::from_seed(&Seed::from_bytes([0u8; 32]));
             let vk = kp.verifying_key();
 
             let msg1 = b"Hello world";
@@ -492,7 +492,7 @@ mod test {
     #[test]
     fn context_length_validation() {
         fn test_ctx_length<P: MlDsaParams>() {
-            let ssk = SigningKey::<P>::from_seed(&Array::default());
+            let ssk = SigningKey::<P>::from_seed(&Seed::from_bytes([0u8; 32]));
             let sk = ssk.expanded_key();
             let vk = ssk.verifying_key();
 
@@ -514,7 +514,7 @@ mod test {
     #[test]
     fn derived_verifying_key_validates_signatures() {
         fn test_derived_vk<P: MlDsaParams>() {
-            let seed = Array([42u8; 32]);
+            let seed = Seed::from_bytes([42u8; 32]);
             let ssk = SigningKey::<P>::from_seed(&seed);
             let sk = ssk.expanded_key();
             let derived_vk = sk.verifying_key();
@@ -538,11 +538,16 @@ mod test {
         use core::fmt::Write;
 
         fn test_debug<P: MlDsaParams>() {
-            let kp = SigningKey::<P>::from_seed(&Array::default());
+            let kp = SigningKey::<P>::from_seed(&Seed::from_bytes([0u8; 32]));
 
             let mut kp_debug = alloc::string::String::new();
             write!(&mut kp_debug, "{kp:?}").unwrap();
             assert!(kp_debug.contains("SigningKey"));
+
+            // The seed itself is redacted too (#83, M4).
+            let mut seed_debug = alloc::string::String::new();
+            write!(&mut seed_debug, "{:?}", kp.as_seed()).unwrap();
+            assert_eq!(seed_debug, "Seed([REDACTED])");
 
             let mut sk_debug = alloc::string::String::new();
             let expanded_key = kp.expanded_key();

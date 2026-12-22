@@ -1,8 +1,8 @@
 //! PKCS#8 private key encoding support.
 
 use crate::{
-    EncodedVerifyingKey, ExpandedSigningKey, MlDsa44, MlDsa65, MlDsa87, MlDsaParams, Signature,
-    SigningKey, VerifyingKey,
+    EncodedVerifyingKey, ExpandedSigningKey, MlDsa44, MlDsa65, MlDsa87, MlDsaParams, Seed,
+    Signature, SigningKey, VerifyingKey,
 };
 pub use ::pkcs8::*;
 use ::pkcs8::{
@@ -99,14 +99,14 @@ where
         let mut reader = der::SliceReader::new(private_key_info.private_key.as_bytes())?;
         let seed_string =
             SeedString::decode_implicit(&mut reader, SEED_TAG_NUMBER)?.ok_or(KeyError::Invalid)?;
-        let seed = seed_string
+        let seed_bytes: [u8; 32] = seed_string
             .value
             .as_bytes()
             .try_into()
             .map_err(|_| KeyError::Invalid)?;
         reader.finish()?;
 
-        Ok(SigningKey::from_seed(&seed))
+        Ok(SigningKey::from_seed(&Seed::from_bytes(seed_bytes)))
     }
 }
 
@@ -120,7 +120,7 @@ where
         let seed_der = SeedString {
             tag_mode: TagMode::Implicit,
             tag_number: SEED_TAG_NUMBER,
-            value: OctetStringRef::new(self.as_seed())?,
+            value: OctetStringRef::new(self.as_seed().expose_bytes())?,
         }
         .to_der()?;
 

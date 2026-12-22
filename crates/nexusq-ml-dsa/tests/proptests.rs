@@ -13,7 +13,7 @@ macro_rules! mldsa_proptests {
     ($name:ident, $alg:ident) => {
         mod $name {
             use ml_dsa::{
-                Signature, SigningKey,
+                Seed, Signature, SigningKey,
                 signature::{DigestSigner, DigestVerifier, Keypair, digest::Update},
                 $alg,
             };
@@ -29,7 +29,7 @@ macro_rules! mldsa_proptests {
                     msg in collection::vec(0u8..u8::MAX, 0..65536),
                     rnd in any::<[u8; 32]>()
                 ) {
-                    let kp = SigningKey::<$alg>::from_seed(&seed.into());
+                    let kp = SigningKey::<$alg>::from_seed(&Seed::from_bytes(seed));
                     let sk = kp.expanded_key();
                     let vk = kp.verifying_key();
 
@@ -43,7 +43,7 @@ macro_rules! mldsa_proptests {
                     seed in any::<[u8; 32]>(),
                     msg in collection::vec(0u8..u8::MAX, 0..65536),
                 ) {
-                    let kp = SigningKey::<$alg>::from_seed(&seed.into());
+                    let kp = SigningKey::<$alg>::from_seed(&Seed::from_bytes(seed));
                     let sk = kp.expanded_key();
                     let vk = kp.verifying_key();
 
@@ -59,7 +59,7 @@ macro_rules! mldsa_proptests {
                     seed in any::<[u8; 32]>(),
                     msg in collection::vec(0u8..u8::MAX, 0..65536),
                 ) {
-                    let kp = SigningKey::<$alg>::from_seed(&seed.into());
+                    let kp = SigningKey::<$alg>::from_seed(&Seed::from_bytes(seed));
                     let sk = kp.expanded_key();
                     let vk = kp.verifying_key();
 

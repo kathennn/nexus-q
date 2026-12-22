@@ -152,13 +152,12 @@ fn verify_group<P: MlDsaParams>(group: &TestGroup, skipped_tests: &mut usize) {
                 .unwrap_or_else(|_| panic!("{at}: hedged test is missing rnd"))
         };
 
-        // ACVP provides the expanded signing key; from_expanded is the only
-        // import path for that form (deprecated but public).
-        #[allow(deprecated)]
+        // ACVP provides the expanded signing key; the doc-hidden
+        // trusted-backend bridge is the only import path for that form.
         let esk = {
             let sk_bytes = ml_dsa::ExpandedSigningKeyBytes::<P>::try_from(tc.sk.as_slice())
                 .unwrap_or_else(|_| panic!("{at}: malformed sk length"));
-            ExpandedSigningKey::<P>::from_expanded(&sk_bytes)
+            ExpandedSigningKey::<P>::from_expanded_for_trusted_backend(&sk_bytes)
         };
 
         let signature = esk.sign_internal(&[&mp], &rnd);

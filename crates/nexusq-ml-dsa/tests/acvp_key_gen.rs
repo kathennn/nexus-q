@@ -57,8 +57,12 @@ fn suite_path() -> PathBuf {
 fn verify_group<P: MlDsaParams>(group: &TestGroup) {
     for tc in &group.tests {
         let at = format!("{} tgId {} tcId {}", SUITE_FILE, group.tg_id, tc.tc_id);
-        let seed = Seed::try_from(tc.seed.as_slice())
+        let seed_bytes: [u8; 32] = tc
+            .seed
+            .as_slice()
+            .try_into()
             .unwrap_or_else(|_| panic!("{at}: seed must be 32 bytes"));
+        let seed = Seed::from_bytes(seed_bytes);
         let esk = ExpandedSigningKey::<P>::from_seed(&seed);
 
         assert_eq!(
@@ -68,10 +72,9 @@ fn verify_group<P: MlDsaParams>(group: &TestGroup) {
         );
 
         // ACVP serializes sk in the expanded form; the comparison goes through
-        // the deprecated-but-public expanded encoding. Key generation itself
+        // the doc-hidden trusted-backend expanded bridge. Key generation itself
         // is the seed-based FIPS 204 ML-DSA.KeyGen_internal path.
-        #[allow(deprecated)]
-        let expanded = esk.to_expanded();
+        let expanded = esk.to_expanded_for_trusted_backend();
         assert_eq!(
             expanded.as_slice(),
             tc.sk.as_slice(),

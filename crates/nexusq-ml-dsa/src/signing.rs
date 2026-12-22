@@ -63,7 +63,7 @@ impl<P: MlDsaParams> SigningKey<P> {
         let verifying_key = expanded_key.verifying_key();
         SigningKey {
             expanded_key: MaybeBox::new(expanded_key),
-            seed: MaybeBox::new(xi.clone()),
+            seed: MaybeBox::new(xi.duplicate_for_storage()),
             #[cfg(feature = "alloc")]
             verifying_key,
         }
@@ -92,7 +92,7 @@ impl<P: MlDsaParams> SigningKey<P> {
     #[inline]
     #[must_use]
     pub fn to_seed(&self) -> Seed {
-        *self.seed
+        self.seed.duplicate_for_storage()
     }
 
     /// The expanded form of the signing key.
@@ -107,15 +107,27 @@ impl<P: MlDsaParams> KeySizeUser for SigningKey<P> {
     type KeySize = U32;
 }
 
+/// The RustCrypto trait fixes the input as the plain
+/// `Array<u8, U32>`; prefer [`SigningKey::from_seed`] with the
+/// redacted [`Seed`] newtype where the trait is not required.
 impl<P: MlDsaParams> KeyInit for SigningKey<P> {
-    fn new(seed: &Seed) -> Self {
-        Self::from_seed(seed)
+    fn new(seed: &hybrid_array::Array<u8, U32>) -> Self {
+        Self::from_seed(&Seed::from_array(*seed))
     }
 }
 
+/// <div class="warning">
+/// <b>Warning!</b>
+///
+/// Calling `to_bytes()` exports raw secret material as a plain array
+/// that does not wipe itself (the RustCrypto trait fixes this return
+/// type). Wrap the result in `Zeroizing` immediately. Prefer
+/// [`SigningKey::to_seed`], which returns the redacted, zeroizing
+/// [`Seed`] newtype.
+/// </div>
 impl<P: MlDsaParams> KeyExport for SigningKey<P> {
-    fn to_bytes(&self) -> Seed {
-        self.to_seed()
+    fn to_bytes(&self) -> hybrid_array::Array<u8, U32> {
+        self.seed.to_array()
     }
 }
 
@@ -123,8 +135,8 @@ impl<P: MlDsaParams> KeyExport for SigningKey<P> {
 #[cfg(feature = "rand_core")]
 impl<P: MlDsaParams> Generate for SigningKey<P> {
     fn try_generate_from_rng<R: TryCryptoRng + ?Sized>(rng: &mut R) -> Result<Self, R::Error> {
-        let seed = Seed::try_generate_from_rng(rng)?;
-        Ok(Self::from_seed(&seed))
+        let seed_bytes = B32::try_generate_from_rng(rng)?;
+        Ok(Self::from_seed(&Seed::from_array(seed_bytes)))
     }
 }
 
@@ -275,7 +287,7 @@ impl<P: MlDsaParams> ExpandedSigningKey<P> {
     #[inline]
     pub fn from_seed(xi: &Seed) -> Self {
         let mut h = H::default()
-            .absorb(xi)
+            .absorb(xi.expose_bytes())
             .absorb(&[P::K::U8])
             .absorb(&[P::L::U8]);
         let rho: B32 = h.squeeze_new();
@@ -454,21 +466,22 @@ impl<P: MlDsaParams> ExpandedSigningKey<P> {
         kp.verifying_key()
     }
 
-    /// DEPRECATED: decode the key from an appropriately sized byte array.
+    /// Decode the key from the legacy expanded byte form.
     ///
-    /// Note that this form is deprecated in practice; prefer to use [`ExpandedSigningKey::from_seed`].
+    /// Not public API: the expanded form's public export was removed
+    /// (issue #83, finding M4). This doc-hidden bridge exists only for
+    /// known-answer tests that import expanded vectors; it carries no
+    /// semver stability. Prefer [`ExpandedSigningKey::from_seed`].
     ///
     /// <div class="warning">
     /// <b>Panics</b>
     ///
-    /// This API does not validate expanded signing keys and can potentially panic if keys are
-    /// malformed or maliciously generated.
-    ///
-    /// To avoid panics, use [`ExpandedSigningKey::from_seed`] instead.
+    /// This does not validate expanded signing keys and can potentially
+    /// panic if keys are malformed or maliciously generated.
     /// </div>
     // Algorithm 25 skDecode
-    #[deprecated(since = "0.1.0", note = "use `ExpandedSigningKey::from_seed` instead")]
-    pub fn from_expanded(enc: &ExpandedSigningKeyBytes<P>) -> Self
+    #[doc(hidden)]
+    pub fn from_expanded_for_trusted_backend(enc: &ExpandedSigningKeyBytes<P>) -> Self
     where
         P: MlDsaParams,
     {
@@ -483,12 +496,15 @@ impl<P: MlDsaParams> ExpandedSigningKey<P> {
         )
     }
 
-    /// DEPRECATED: encode the key in a fixed-size byte array.
+    /// Encode the key in the legacy expanded byte form.
     ///
-    /// Note that this form is deprecated in practice; prefer to use [`SigningKey::to_seed`].
+    /// Not public API (see
+    /// [`ExpandedSigningKey::from_expanded_for_trusted_backend`]): the
+    /// result is plain secret material that does not wipe itself; wrap
+    /// it in `Zeroizing` immediately. Prefer [`SigningKey::to_seed`].
     // Algorithm 24 skEncode
-    #[deprecated(since = "0.1.0", note = "use `SigningKey::to_seed` instead")]
-    pub fn to_expanded(&self) -> ExpandedSigningKeyBytes<P>
+    #[doc(hidden)]
+    pub fn to_expanded_for_trusted_backend(&self) -> ExpandedSigningKeyBytes<P>
     where
         P: MlDsaParams,
     {

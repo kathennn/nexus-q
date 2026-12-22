@@ -134,7 +134,7 @@ macro_rules! mldsa_sign_seed_test {
             let tests = load_json_file!($json_file);
 
             for group in tests.groups {
-                let Ok(seed) = Seed::try_from(group.private_seed.as_slice()) else {
+                let Ok(seed_bytes) = <[u8; 32]>::try_from(group.private_seed.as_slice()) else {
                     assert!(
                         group
                             .tests
@@ -144,7 +144,7 @@ macro_rules! mldsa_sign_seed_test {
                     );
                     continue;
                 };
-                let sk = SigningKey::<$params>::from_seed(&seed);
+                let sk = SigningKey::<$params>::from_seed(&Seed::from_bytes(seed_bytes));
 
                 for test in &group.tests {
                     println!("Test #{}: {} ({:?})", test.id, &test.comment, &test.result);
