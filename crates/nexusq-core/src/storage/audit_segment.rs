@@ -118,7 +118,6 @@ impl std::fmt::Display for SegmentId {
 }
 
 /// A segment: a file holding a chain of events.
-#[derive(Clone)]
 pub struct AuditSegment {
     id: SegmentId,
     format_version: u8,
@@ -253,6 +252,23 @@ impl AuditSegment {
             buf.extend_from_slice(&last.hash);
         }
         Ok(authenticate_segment(&self.auth_key, &buf))
+    }
+
+    /// Hash this segment would have without its last event. Used only
+    /// to recognise an authenticated anchor lagging exactly one append.
+    pub(crate) fn hash_without_last_event(&self) -> Option<[u8; HASH_LEN]> {
+        if self.events.is_empty() {
+            return None;
+        }
+        let mut buf = Vec::with_capacity(HASH_LEN + KEY_EPOCH_ID_LEN + HASH_LEN);
+        buf.extend_from_slice(&self.prev_segment);
+        if self.format_version >= FORMAT_VERSION {
+            buf.extend_from_slice(&self.key_epoch_id);
+        }
+        if self.events.len() > 1 {
+            buf.extend_from_slice(&self.events[self.events.len() - 2].hash);
+        }
+        Some(authenticate_segment(&self.auth_key, &buf))
     }
 
     /// Verifies the whole chain:
@@ -454,14 +470,17 @@ impl AuditSegment {
         let path = path.as_ref();
         let bytes = self.to_bytes()?;
         let (tmp, mut file) = create_unique_temp_file(path)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
+        if let Err(error) = file.write_all(&bytes).and_then(|()| sync_temp_file(&file)) {
+            drop(file);
+            let _ = fs::remove_file(&tmp);
+            return Err(DbError::Io(error));
+        }
         drop(file);
         if let Err(e) = replace_file(&tmp, path) {
             let _ = fs::remove_file(&tmp);
             return Err(DbError::Io(e));
         }
-        sync_parent_dir(path)?;
+        let _ = sync_parent_dir(path)?;
         Ok(())
     }
 }
@@ -487,6 +506,22 @@ fn authenticate_segment(key: &[u8; HASH_LEN], data: &[u8]) -> [u8; HASH_LEN] {
     }
     outer.update(inner_hash);
     outer.finalize().into()
+}
+
+/// Syncs the temp segment file before it is renamed over the visible
+/// segment. Split out so tests can inject a failure at exactly this
+/// call site: the injected error replaces the `sync_all` result, it
+/// is not a real filesystem sync failure (the temp file was fully
+/// written and is then cleaned up by the caller's error path, exactly
+/// as for a genuine `sync_all` error).
+fn sync_temp_file(file: &fs::File) -> std::io::Result<()> {
+    #[cfg(test)]
+    if test_hooks::take_fail_next_save_sync() {
+        return Err(std::io::Error::other(
+            "injected audit segment sync failure (simulated at the sync_all call site)",
+        ));
+    }
+    file.sync_all()
 }
 
 fn create_unique_temp_file(path: &Path) -> Result<(PathBuf, fs::File), DbError> {
@@ -517,6 +552,20 @@ fn create_unique_temp_file(path: &Path) -> Result<(PathBuf, fs::File), DbError> 
         std::io::ErrorKind::AlreadyExists,
         "could not allocate unique audit temp file",
     )))
+}
+
+#[cfg(test)]
+pub(crate) mod test_hooks {
+    use std::cell::Cell;
+    thread_local! {
+        static FAIL_NEXT_SAVE_SYNC: Cell<bool> = const { Cell::new(false) };
+    }
+    pub(crate) fn fail_next_save_sync() {
+        FAIL_NEXT_SAVE_SYNC.with(|flag| flag.set(true));
+    }
+    pub(crate) fn take_fail_next_save_sync() -> bool {
+        FAIL_NEXT_SAVE_SYNC.with(|flag| flag.replace(false))
+    }
 }
 
 #[cfg(test)]

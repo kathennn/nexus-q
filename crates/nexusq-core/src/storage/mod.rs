@@ -6,6 +6,7 @@ pub mod audit_log;
 pub mod audit_segment;
 pub mod backup;
 pub mod db;
+pub(crate) mod file_lock;
 
 pub use audit_event::{
     AuditEvent, AuditEventSpec, EventOutcome, EventType, GENESIS_HASH, HASH_LEN,

@@ -174,7 +174,7 @@ fn denied_operations_are_recorded_in_the_audit_log() {
 
     // Verify through the authenticated session key and inspect the current segment.
     session.verify_audit().unwrap();
-    let events = session.audit_events().unwrap();
+    let events = session.audit_events().unwrap().unwrap();
 
     let denied = events
         .iter()
@@ -194,7 +194,7 @@ fn audit_records_policy_changed_events() {
     session.clear_policies().unwrap();
 
     session.verify_audit().unwrap();
-    let events = session.audit_events().unwrap();
+    let events = session.audit_events().unwrap().unwrap();
 
     // Two PolicyChanged events.
     let count = events
@@ -218,7 +218,7 @@ fn policies_persist_across_lock_and_unlock() {
     // Reopen: the policies should still be attached and enforced.
     let vault = Vault::open(&vault_path).unwrap();
     let session = vault.unlock(b"vault-pass").unwrap();
-    assert!(session.policies().is_some());
+    assert!(session.policies().unwrap().is_some());
 
     // Generate is allowed (KeyCreate), but activation is not.
     let mut session = session;

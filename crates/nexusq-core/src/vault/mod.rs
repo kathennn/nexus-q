@@ -19,8 +19,14 @@ pub mod timestamp;
 pub mod wrapping;
 
 pub use algorithm::{Algorithm, AlgorithmError, Category};
-pub use body::{CURRENT_SCHEMA_VERSION, VaultBody, VaultMetadata};
-pub use container::{MigrationReport, Session, SessionLockError, Vault, VaultError};
+pub use body::{
+    CURRENT_SCHEMA_VERSION, PendingAuditOperation, PendingAuditOperationKind, VaultBody,
+    VaultMetadata,
+};
+pub use container::{
+    IdentitySummary, KeyDetail, KeySummary, MigrationReport, Session, SessionCloseError,
+    SessionLockError, Vault, VaultError,
+};
 pub use envelope::{
     Envelope, EnvelopeAlgorithm, EnvelopeHeader, FORMAT_VERSION as ENVELOPE_FORMAT_VERSION,
     MAGIC as ENVELOPE_MAGIC,
@@ -31,8 +37,8 @@ pub use file_ops::{
     encrypt_file_with_key_and_cipher, encrypted_path_for,
 };
 pub use header::{
-    FORMAT_VERSION, HeaderError, KdfAlgorithm, KdfParams, MAGIC, MIN_FORMAT_VERSION, SALT_LEN,
-    VaultCipher, VaultCipherError, VaultHeader,
+    FLAG_PENDING_AUDIT_OPERATION, FORMAT_VERSION, HeaderError, KdfAlgorithm, KdfParams, MAGIC,
+    MIN_FORMAT_VERSION, SALT_LEN, VaultCipher, VaultCipherError, VaultHeader,
 };
 pub use key_id::{KeyId, KeyIdError};
 pub use lifecycle::{DestructionConfirmation, LifecycleError, RevokeReason};

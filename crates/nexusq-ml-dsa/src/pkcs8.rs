@@ -149,7 +149,8 @@ where
     type Error = ::pkcs8::Error;
 
     fn try_from(private_key_info: PrivateKeyInfoRef<'_>) -> Result<Self> {
-        SigningKey::try_from(private_key_info).map(|sk| sk.expanded_key().clone())
+        SigningKey::<P>::try_from(private_key_info)
+            .map(|sk| ExpandedSigningKey::from_seed(sk.as_seed()))
     }
 }
 

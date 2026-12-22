@@ -34,7 +34,12 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 /// ML-DSA signing key (i.e. private/secret key).
 ///
 /// This type is initialized through a [`Seed`], and can be used to generate ML-DSA signatures.
-#[derive(Clone)]
+/// Deliberately not `Clone`: cloning would duplicate secret key material.
+/// ```compile_fail
+/// fn assert_clone<T: Clone>() {}
+/// assert_clone::<ml_dsa::SigningKey<ml_dsa::MlDsa65>>();
+/// assert_clone::<ml_dsa::ExpandedSigningKey<ml_dsa::MlDsa65>>();
+/// ```
 pub struct SigningKey<P: MlDsaParams> {
     /// The expanded form of the signing key.
     expanded_key: MaybeBox<ExpandedSigningKey<P>>,
@@ -53,35 +58,9 @@ impl<P: MlDsaParams> SigningKey<P> {
     /// This method reflects the `ML-DSA.KeyGen_internal` algorithm from FIPS 204 (Algorithm 6).
     #[must_use]
     pub fn from_seed(xi: &Seed) -> Self {
-        // Derive seeds
-        let mut h = H::default()
-            .absorb(xi)
-            .absorb(&[P::K::U8])
-            .absorb(&[P::L::U8]);
-
-        let rho: B32 = h.squeeze_new();
-        let rhop: B64 = h.squeeze_new();
-        let K: B32 = h.squeeze_new();
-
-        // Sample private key components
-        let A_hat = expand_a::<P::K, P::L>(&rho);
-        let s1 = expand_s::<P::L>(&rhop, P::Eta::ETA, 0);
-        let s2 = expand_s::<P::K>(&rhop, P::Eta::ETA, P::L::USIZE);
-
-        // Compute derived values
-        let As1_hat = &A_hat * &s1.ntt();
-        let t = &As1_hat.ntt_inverse() + &s2;
-
-        // Compress and encode
-        let (t1, t0) = t.power2round();
-
-        let enc = VerifyingKey::<P>::encode_internal(&rho, &t1);
-        let tr: B64 = H::default().absorb(&enc).squeeze_new();
-        let expanded_key = ExpandedSigningKey::new(rho, K, tr, s1, s2, t0, A_hat);
-
+        let expanded_key = ExpandedSigningKey::from_seed(xi);
         #[cfg(feature = "alloc")]
         let verifying_key = expanded_key.verifying_key();
-
         SigningKey {
             expanded_key: MaybeBox::new(expanded_key),
             seed: MaybeBox::new(xi.clone()),
@@ -231,7 +210,6 @@ impl<P: MlDsaParams> Drop for SigningKey<P> {
 impl<P: MlDsaParams> ZeroizeOnDrop for SigningKey<P> {}
 
 /// An ML-DSA signing key
-#[derive(Clone)]
 pub struct ExpandedSigningKey<P: MlDsaParams> {
     rho: B32,
     K: B32,
@@ -295,9 +273,23 @@ impl<P: MlDsaParams> ExpandedSigningKey<P> {
     /// signing key.
     #[must_use]
     #[inline]
-    pub fn from_seed(seed: &Seed) -> Self {
-        let kp = SigningKey::from_seed(seed);
-        (*kp.expanded_key).clone()
+    pub fn from_seed(xi: &Seed) -> Self {
+        let mut h = H::default()
+            .absorb(xi)
+            .absorb(&[P::K::U8])
+            .absorb(&[P::L::U8]);
+        let rho: B32 = h.squeeze_new();
+        let rhop: B64 = h.squeeze_new();
+        let K: B32 = h.squeeze_new();
+        let A_hat = expand_a::<P::K, P::L>(&rho);
+        let s1 = expand_s::<P::L>(&rhop, P::Eta::ETA, 0);
+        let s2 = expand_s::<P::K>(&rhop, P::Eta::ETA, P::L::USIZE);
+        let As1_hat = &A_hat * &s1.ntt();
+        let t = &As1_hat.ntt_inverse() + &s2;
+        let (t1, t0) = t.power2round();
+        let enc = VerifyingKey::<P>::encode_internal(&rho, &t1);
+        let tr: B64 = H::default().absorb(&enc).squeeze_new();
+        ExpandedSigningKey::new(rho, K, tr, s1, s2, t0, A_hat)
     }
 
     /// This method reflects the ML-DSA.Sign_internal algorithm from FIPS 204. It does not

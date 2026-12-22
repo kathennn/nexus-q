@@ -900,11 +900,13 @@ async fn list_keys(State(state): State<AppState>) -> StdResult<Json<Vec<KeyRespo
     };
     let keys = session
         .list_keys()
+        .map_err(|err| ApiError::Core(err.into()))?
+        .into_iter()
         .map(|key| KeyResponse {
-            key_id: key.key_id().to_string(),
-            algorithm: key.algorithm().as_str().to_string(),
-            purpose: key.purpose().as_str().to_string(),
-            status: key.status().to_string(),
+            key_id: key.key_id.to_string(),
+            algorithm: key.algorithm.as_str().to_string(),
+            purpose: key.purpose.as_str().to_string(),
+            status: key.status.to_string(),
         })
         .collect();
     Ok(Json(keys))
@@ -929,12 +931,15 @@ async fn create_key(
     let key_id = session
         .generate_key(algorithm, purpose)
         .map_err(|err| ApiError::Core(err.into()))?;
-    let key = session.find_key(&key_id).ok_or(ApiError::Internal)?;
+    let key = session
+        .find_key(&key_id)
+        .map_err(|err| ApiError::Core(err.into()))?
+        .ok_or(ApiError::Internal)?;
     Ok(Json(KeyResponse {
-        key_id: key.key_id().to_string(),
-        algorithm: key.algorithm().as_str().to_string(),
-        purpose: key.purpose().as_str().to_string(),
-        status: key.status().to_string(),
+        key_id: key.key_id.to_string(),
+        algorithm: key.algorithm.as_str().to_string(),
+        purpose: key.purpose.as_str().to_string(),
+        status: key.status.to_string(),
     }))
 }
 
@@ -1072,7 +1077,10 @@ async fn audit(State(state): State<AppState>) -> StdResult<Json<AuditResponse>, 
     let Some(session) = vault.session.as_ref() else {
         return Err(ApiError::Locked);
     };
-    let events = session.audit_events().unwrap_or_default();
+    let events = session
+        .audit_events()
+        .map_err(|err| ApiError::Core(err.into()))?
+        .unwrap_or_default();
     let verified = session.verify_audit().is_ok();
     Ok(Json(AuditResponse {
         verified,

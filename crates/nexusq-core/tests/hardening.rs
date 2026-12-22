@@ -24,7 +24,7 @@ fn vault_create_open_unlock_lock_reopen_compatibility() {
     session.lock().unwrap();
     let reopened = Vault::open(&path).unwrap();
     let session = reopened.unlock(b"pw").unwrap();
-    assert_eq!(session.key_count(), 1);
+    assert_eq!(session.key_count().unwrap(), 1);
     assert_eq!(
         session.decrypt(&envelope).unwrap().as_slice(),
         b"compatibility payload"
