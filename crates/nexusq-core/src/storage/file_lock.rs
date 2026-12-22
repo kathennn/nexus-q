@@ -53,7 +53,7 @@ pub(crate) fn audit_lock_path(audit_dir: &Path) -> PathBuf {
 fn o_nofollow() -> io::Result<i32> {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
-        return Ok(0o400_000);
+        Ok(0o400_000)
     }
     // Apple platforms and the BSDs share the historical BSD value,
     // but each family is listed separately so a value is never
@@ -67,28 +67,28 @@ fn o_nofollow() -> io::Result<i32> {
         target_os = "visionos"
     ))]
     {
-        return Ok(0x0100);
+        Ok(0x0100)
     }
     #[cfg(any(target_os = "freebsd", target_os = "dragonfly"))]
     {
-        return Ok(0x0100);
+        Ok(0x0100)
     }
     // OpenBSD <sys/fcntl.h>: `#define O_NOFOLLOW 0x0100`. This is
     // NOT the illumos/Solaris value below; sharing 0x0002_0000 with
     // OpenBSD would pass an unrelated flag and follow symlinks.
     #[cfg(target_os = "openbsd")]
     {
-        return Ok(0x0100);
+        Ok(0x0100)
     }
     // NetBSD <sys/fcntl.h>: `#define O_NOFOLLOW 0x00000100`.
     #[cfg(target_os = "netbsd")]
     {
-        return Ok(0x0100);
+        Ok(0x0100)
     }
     // illumos/Solaris <sys/fcntl.h>: `#define O_NOFOLLOW 0x20000`.
     #[cfg(any(target_os = "illumos", target_os = "solaris"))]
     {
-        return Ok(0x0002_0000);
+        Ok(0x0002_0000)
     }
     #[cfg(not(any(
         target_os = "linux",
@@ -106,10 +106,10 @@ fn o_nofollow() -> io::Result<i32> {
         target_os = "solaris"
     )))]
     {
-        return Err(io::Error::new(
+        Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "no-follow sidecar open is unsupported on this platform",
-        ));
+        ))
     }
 }
 
@@ -126,12 +126,7 @@ fn windows_identity_matches(
     descriptor_index: Option<u64>,
     path_index: Option<u64>,
 ) -> bool {
-    match (
-        descriptor_volume,
-        path_volume,
-        descriptor_index,
-        path_index,
-    ) {
+    match (descriptor_volume, path_volume, descriptor_index, path_index) {
         (Some(dv), Some(pv), Some(di), Some(pi)) => dv == pv && di == pi,
         _ => false,
     }
