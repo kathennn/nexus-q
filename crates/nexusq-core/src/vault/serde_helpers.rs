@@ -31,6 +31,10 @@ pub enum CborError {
 }
 
 
+/// Cap on trusting an untrusted size hint for an initial allocation.
+/// Larger values grow incrementally as bytes actually arrive.
+const MAX_INITIAL_RESERVE: usize = 64 * 1024;
+
 /// Writer whose growth never uses `Vec` reallocation for secret bytes.
 ///
 /// Growth order is exact: reserve a new buffer first, copy the current
@@ -39,6 +43,7 @@ pub enum CborError {
 /// intact; it is still zeroized when this writer is dropped. This is
 /// best-effort zeroization: copies made inside serializers or other
 /// libraries are outside this writer's control.
+
 fn wipe_vec(buf: &mut Vec<u8>) {
     for byte in buf.iter_mut() { byte.zeroize(); }
     for slot in buf.spare_capacity_mut() { slot.write(0); }
@@ -52,7 +57,12 @@ pub struct ZeroizingWriter {
 
 impl ZeroizingWriter {
     pub fn with_capacity(capacity: usize) -> Self {
-        Self { buf: Vec::with_capacity(capacity), #[cfg(test)] last_wiped_old: Vec::new() }
+        // A hint must never panic or force a huge allocation: cap the
+        // initial reservation and fall back to empty on failure; growth
+        // in `ensure` is checked and fallible.
+        let mut buf = Vec::new();
+        let _ = buf.try_reserve_exact(capacity.min(MAX_INITIAL_RESERVE));
+        Self { buf, #[cfg(test)] last_wiped_old: Vec::new() }
     }
     fn ensure(&mut self, additional: usize) -> io::Result<()> {
         let needed = self.buf.len().checked_add(additional)
@@ -123,29 +133,49 @@ pub fn read_sensitive_file(path: &Path, max_len: Option<u64>) -> io::Result<Zero
     Ok(out)
 }
 
+/// Next capacity when growing a secret buffer to hold at least
+/// `needed` bytes: checked arithmetic, controlled error on overflow.
+fn next_capacity(current: usize, needed: usize) -> Result<usize, ()> {
+    let doubled = current.checked_mul(2).ok_or(())?;
+    Ok(doubled.max(needed).max(64))
+}
+
+/// Fallible initial reservation for an untrusted size hint: never
+/// allocates more than [`MAX_INITIAL_RESERVE`] up front, however large
+/// the hint claims to be, and reports failure instead of panicking.
+fn reserve_hinted(hint: usize) -> Result<Vec<u8>, ()> {
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(hint.min(MAX_INITIAL_RESERVE)).map_err(|_| ())?;
+    Ok(buf)
+}
+
 /// Deserializes a CBOR sequence of bytes (the existing `Vec<u8>` wire
-/// format; bytes, fields and semantics are unchanged) into a buffer that
-/// is pre-sized from the sequence length when the deserializer reports
-/// it, avoiding growth reallocations of secret material. Partial parses
-/// drop through `Zeroizing`, wiping what was collected. Limitation:
-/// ciborium/serde may still make internal temporary copies (for example
-/// for indefinite-length sequences without a size hint); this helper
-/// cannot wipe copies inside those libraries.
-pub fn deserialize_zeroizing_vec<'de, D>(deserializer: D) -> Result<Vec<u8>, D::Error>
+/// format; bytes, fields and semantics are unchanged) into zeroizing
+/// final storage. The initial allocation is fallible and capped (an
+/// untrusted `size_hint` cannot force a huge allocation), growth uses
+/// checked arithmetic and wipes the old buffer before releasing it,
+/// and partial parses drop through `Zeroizing`. Limitation:
+/// ciborium/serde may still make internal temporary copies; this
+/// helper cannot wipe copies inside those libraries. Best effort only.
+pub fn deserialize_zeroizing_vec<'de, D>(deserializer: D) -> Result<Zeroizing<Vec<u8>>, D::Error>
 where D: Deserializer<'de> {
     struct V;
     impl<'de> Visitor<'de> for V {
-        type Value = Vec<u8>;
+        type Value = Zeroizing<Vec<u8>>;
         fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             f.write_str("a sequence of bytes")
         }
-        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<u8>, A::Error> {
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Zeroizing<Vec<u8>>, A::Error> {
             let hint = seq.size_hint().unwrap_or(0);
-            let mut out = Zeroizing::new(Vec::with_capacity(hint));
+            let buf = reserve_hinted(hint)
+                .map_err(|_| serde::de::Error::custom("reserve failed"))?;
+            let mut out = Zeroizing::new(buf);
             while let Some(byte) = seq.next_element::<u8>()? {
                 if out.len() == out.capacity() {
-                    // Grow manually: reserve new, copy, wipe old.
-                    let new_capacity = (out.capacity() * 2).max(64);
+                    let needed = out.len().checked_add(1)
+                        .ok_or_else(|| serde::de::Error::custom("size overflow"))?;
+                    let new_capacity = next_capacity(out.capacity(), needed)
+                        .map_err(|_| serde::de::Error::custom("size overflow"))?;
                     let mut new_buf = Vec::new();
                     new_buf.try_reserve_exact(new_capacity)
                         .map_err(|_| serde::de::Error::custom("reserve failed"))?;
@@ -155,10 +185,21 @@ where D: Deserializer<'de> {
                 }
                 out.push(byte);
             }
-            Ok(std::mem::take(&mut *out))
+            Ok(out)
         }
     }
     deserializer.deserialize_seq(V)
+}
+
+/// Like [`deserialize_zeroizing_vec`], but returns the allocation as a
+/// plain `Vec<u8>` (moved, not copied) for fields whose public type is
+/// `Vec<u8>` for API compatibility. Callers must store it in a type
+/// whose `Drop` zeroizes it (e.g. `WrappedKeyMaterial`); otherwise the
+/// final storage is not protected.
+pub fn deserialize_secret_vec<'de, D>(deserializer: D) -> Result<Vec<u8>, D::Error>
+where D: Deserializer<'de> {
+    let mut out = deserialize_zeroizing_vec(deserializer)?;
+    Ok(std::mem::take(&mut *out))
 }
 
 /// Serializes `value` to CBOR bytes.
@@ -305,7 +346,7 @@ mod tests {
 
     #[derive(serde::Serialize, serde::Deserialize, PartialEq, Debug)]
     struct SecretBytes {
-        #[serde(deserialize_with = "deserialize_zeroizing_vec")]
+        #[serde(deserialize_with = "deserialize_secret_vec")]
         material: Vec<u8>,
     }
 
@@ -319,6 +360,16 @@ mod tests {
         assert_eq!(bytes, to_vec(&Plain { material: vec![0xA5; 300] }).unwrap());
         let back: SecretBytes = from_slice(&bytes).unwrap();
         assert_eq!(back, value);
+    }
+
+    #[test]
+    fn capacity_growth_is_checked_and_hint_is_capped() {
+        assert_eq!(next_capacity(0, 1), Ok(64));
+        assert_eq!(next_capacity(64, 65), Ok(128));
+        assert!(next_capacity(usize::MAX / 2 + 1, 1).is_err());
+        // A hostile hint cannot force a huge initial allocation.
+        let buf = reserve_hinted(usize::MAX).unwrap();
+        assert!(buf.capacity() <= MAX_INITIAL_RESERVE);
     }
 
     #[test]

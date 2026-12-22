@@ -17,7 +17,7 @@
 //! See `docs/STORAGE.md` §4.4.
 
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use super::{KeyRecord, Timestamp};
 use crate::identity::Identity;
@@ -28,15 +28,16 @@ use crate::policy::PolicySet;
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditKeyEpoch {
     id: [u8; 16],
+    /// Final storage is zeroizing, not only the deserialization buffer.
     #[serde(deserialize_with = "super::serde_helpers::deserialize_zeroizing_vec")]
-    key: Vec<u8>,
+    key: Zeroizing<Vec<u8>>,
 }
 
 impl AuditKeyEpoch {
     pub(crate) fn new(id: [u8; 16], mut key: [u8; 32]) -> Self {
         let material = key.to_vec();
         key.zeroize();
-        Self { id, key: material }
+        Self { id, key: Zeroizing::new(material) }
     }
 
     pub(crate) fn id(&self) -> &[u8; 16] {
@@ -54,12 +55,6 @@ impl std::fmt::Debug for AuditKeyEpoch {
             .field("id", &hex::encode(self.id))
             .field("key", &"[REDACTED]")
             .finish()
-    }
-}
-
-impl Drop for AuditKeyEpoch {
-    fn drop(&mut self) {
-        self.key.zeroize();
     }
 }
 

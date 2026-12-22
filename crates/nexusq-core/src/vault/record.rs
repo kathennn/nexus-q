@@ -65,17 +65,17 @@ pub enum WrappedKeyMaterial {
     ///
     /// Fixed length for the algorithms NEXUS-Q supports; the vault
     /// checks it against the algorithm's `secret_key_len`.
-    Symmetric(#[serde(deserialize_with = "super::serde_helpers::deserialize_zeroizing_vec")] Vec<u8>),
+    Symmetric(#[serde(deserialize_with = "super::serde_helpers::deserialize_secret_vec")] Vec<u8>),
 
     /// Private key material for an asymmetric algorithm (Ed25519,
     /// ML-KEM, and later ML-DSA).
-    Asymmetric(#[serde(deserialize_with = "super::serde_helpers::deserialize_zeroizing_vec")] Vec<u8>),
+    Asymmetric(#[serde(deserialize_with = "super::serde_helpers::deserialize_secret_vec")] Vec<u8>),
 
     /// Reference to a key that lives in hardware (TPM, HSM, SE).
     ///
     /// The vault never sees the raw private key for these; it stores
     /// only an opaque handle that the hardware backend understands.
-    HardwareHandle(#[serde(deserialize_with = "super::serde_helpers::deserialize_zeroizing_vec")] Vec<u8>),
+    HardwareHandle(#[serde(deserialize_with = "super::serde_helpers::deserialize_secret_vec")] Vec<u8>),
 }
 
 impl WrappedKeyMaterial {
@@ -138,6 +138,23 @@ impl WrappedKeyMaterial {
         // `Vec::zeroize` also wipes spare capacity, then clears.
         bytes.zeroize();
         debug_assert!(bytes.is_empty());
+    }
+}
+
+/// Final-lifecycle zeroization: dropping any `WrappedKeyMaterial`
+/// (including clones and values produced by deserialization) wipes the
+/// wrapped bytes and spare capacity before the allocation is released.
+/// The public variant payloads stay `Vec<u8>` for API compatibility;
+/// this `Drop` impl is what protects the final storage, not only the
+/// temporary buffer used while deserializing. Best effort only: copies
+/// made by callers, serializers, or other libraries are not reached.
+impl Drop for WrappedKeyMaterial {
+    fn drop(&mut self) {
+        let bytes = match self {
+            Self::Symmetric(b) | Self::Asymmetric(b) | Self::HardwareHandle(b) => b,
+        };
+        // `Vec::zeroize` wipes length and spare capacity, then clears.
+        bytes.zeroize();
     }
 }
 

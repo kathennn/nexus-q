@@ -1834,7 +1834,7 @@ impl Session {
         // reached, and the destruction is durable only after a
         // successful lock persists the body.
         record.material.zeroize_and_clear();
-        let empty = match record.material {
+        let empty = match &record.material {
             super::record::WrappedKeyMaterial::Symmetric(_) => {
                 super::record::WrappedKeyMaterial::Symmetric(Vec::new())
             }
