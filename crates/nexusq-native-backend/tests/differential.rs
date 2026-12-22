@@ -2,8 +2,6 @@
 //! RustCrypto code currently shipped by NEXUS-Q (vendor/ml-kem, vendor/ml-dsa).
 //! Byte-for-byte equality on deterministic paths; cross-verification on
 //! randomized paths; negative tests for FIPS 203/204 input checks.
-#![allow(deprecated)]
-use ml_kem::ExpandedKeyEncoding;
 use ml_kem::kem::{Decapsulate, KeyExport};
 use nexusq_native_backend::{Error, mldsa65, mlkem768, mlkem1024};
 
@@ -34,16 +32,19 @@ macro_rules! kem_diff {
             for i in 0..iters() {
                 let seed: [u8; 64] = rnd();
                 let (nsk, npk) = $native::generate_derand(&seed).unwrap();
-                let rsk = <ml_kem::DecapsulationKey<$rs>>::from_seed(seed.into());
+                let rsk =
+                    <ml_kem::DecapsulationKey<$rs>>::from_seed(ml_kem::Seed::from_bytes(seed));
                 let rpk = rsk.encapsulation_key().clone();
                 assert_eq!(
                     npk.0.as_slice(),
                     rpk.to_bytes().as_slice(),
                     "pk mismatch iter {i}"
                 );
+                let mut expanded = vec![0u8; nsk.as_bytes().as_slice().len()];
+                rsk.write_expanded_bytes_for_trusted_backend(&mut expanded);
                 assert_eq!(
                     nsk.as_bytes().as_slice(),
-                    rsk.to_expanded_bytes().as_slice(),
+                    expanded.as_slice(),
                     "sk mismatch iter {i}"
                 );
 
@@ -116,16 +117,19 @@ fn mldsa65_matches_rustcrypto() {
     for i in 0..iters() {
         let seed: [u8; 32] = rnd();
         let (nsk, npk) = mldsa65::generate_from_seed(&seed).unwrap();
-        let rkp = ml_dsa::SigningKey::<MlDsa65>::from_seed(&seed.into());
+        let rkp = ml_dsa::SigningKey::<MlDsa65>::from_seed(&ml_dsa::Seed::from_bytes(seed));
         let rvk = rkp.verifying_key();
         assert_eq!(
             npk.0.as_slice(),
             rvk.encode().as_slice(),
             "pk mismatch iter {i}"
         );
+        let mut expanded = vec![0u8; nsk.as_bytes().as_slice().len()];
+        rkp.expanded_key()
+            .write_expanded_for_trusted_backend(&mut expanded);
         assert_eq!(
             nsk.as_bytes().as_slice(),
-            rkp.expanded_key().to_expanded().as_slice(),
+            expanded.as_slice(),
             "sk mismatch iter {i}"
         );
 

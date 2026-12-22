@@ -93,3 +93,21 @@ NEXUS-Q is software. The software backend does not provide hardware isolation
 from a compromised OS, kernel, hypervisor, or physical attacker. TPM/HSM/Secure
 Element support is an abstraction/future integration point unless a concrete
 provider is explicitly documented and tested.
+
+## Secret-material representation limits (ML-KEM / ML-DSA)
+
+`ml_kem::Seed` and `ml_dsa::Seed` are redacted, non-`Clone`/`Copy`,
+zeroizing newtypes; byte access is explicit (`from_bytes` /
+`expose_bytes`). This does not protect every representation: the
+RustCrypto trait surface is retained for interoperability, so
+`KeyExport::to_bytes()` on a decapsulation/signing key and the KEM
+`SharedKey` return are plain arrays that do not redact `Debug` and do
+not wipe themselves. Calling them is a deliberate export of raw secret
+material; wrap results in `Zeroizing` immediately and wipe the
+original. The legacy expanded ML-KEM/ML-DSA key encodings are no
+longer public API and their byte types are crate-private, not
+nameable by callers; the remaining doc-hidden slice bridge is only
+for the trusted native backend and known-answer tests, carries no
+semver stability, and is not a private or supported import/export
+path. Wiping is best-effort and never guarantees physical
+erasure of copies made by moves, registers, or callees.

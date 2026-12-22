@@ -75,8 +75,11 @@ where
         let seed_string = SeedString::decode_implicit(&mut reader, 0.into())
             .unwrap()
             .unwrap();
-        let seed = Seed::try_from(seed_string.value.as_bytes()).unwrap();
-        assert_eq!(decaps_key, K::DecapsulationKey::from(seed));
+        let seed_bytes: [u8; 64] = seed_string.value.as_bytes().try_into().unwrap();
+        assert_eq!(
+            decaps_key,
+            K::DecapsulationKey::from(Seed::from_bytes(seed_bytes))
+        );
     }
 
     // TEST: (de)serialize decapsulation key into DER document with the blanket implementation for DecodePrivateKey
@@ -209,9 +212,10 @@ fn pkcs8_can_read_reference_private_keys() {
         let seed_string = SeedString::decode_implicit(&mut reader, 0.into())
             .unwrap()
             .unwrap();
-        let seed = Seed::try_from(seed_string.value.as_bytes()).unwrap();
+        let seed_bytes: [u8; 64] = seed_string.value.as_bytes().try_into().unwrap();
+        let seed = Seed::from_bytes(seed_bytes);
 
-        let given_prefix = &seed[..length];
+        let given_prefix = &seed.expose_bytes()[..length];
         assert_eq!(given_prefix, expected_seed_prefix);
     }
 

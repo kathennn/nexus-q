@@ -65,13 +65,14 @@ mod pke;
 /// Section 7. Parameter Sets
 mod param;
 
+/// Seed newtype (secret material, redacted `Debug`)
+mod seed;
+
 // PKCS#8 key encoding support (doc comments in module)
 pub mod pkcs8;
 
 pub use array::{self, ArraySize};
 pub use decapsulation_key::DecapsulationKey;
-#[allow(deprecated)]
-pub use decapsulation_key::ExpandedKeyEncoding;
 pub use encapsulation_key::EncapsulationKey;
 pub use kem::{
     self, Ciphertext, Decapsulate, Encapsulate, FromSeed, Generate, InvalidKey, Kem, Key,
@@ -80,11 +81,12 @@ pub use kem::{
 pub use ml_kem_512::MlKem512;
 pub use ml_kem_768::MlKem768;
 pub use ml_kem_1024::MlKem1024;
-pub use param::{ExpandedDecapsulationKey, ParameterSet};
+pub use param::ParameterSet;
+pub use seed::Seed;
 
 use array::{
     Array,
-    sizes::{U2, U3, U4, U5, U10, U11, U32, U64},
+    sizes::{U2, U3, U4, U5, U10, U11, U32},
 };
 use core::fmt::Debug;
 
@@ -105,17 +107,13 @@ pub(crate) fn wipe<T: zeroize::Zeroize>(value: &mut T) {
 #[cfg(not(feature = "zeroize"))]
 pub(crate) fn wipe<T>(_value: &mut T) {}
 
-/// ML-KEM seeds are decapsulation (private) keys, which are consistently 64-bytes across all
-/// security levels, and are the preferred serialization for representing such keys.
-pub type Seed = Array<u8, U64>;
-
 /// ML-KEM-512 is the parameter set for security category 1, corresponding to key search on a block
 /// cipher with a 128-bit key.
 pub mod ml_kem_512 {
     use crate::{
         Debug, ParameterSet, U2, U3, U4, U10,
         kem::Kem,
-        param::{self, EncodedUSize, EncodedVSize},
+        param::{EncodedUSize, EncodedVSize},
     };
     use array::{sizes::U32, typenum::Sum};
 
@@ -149,11 +147,6 @@ pub mod ml_kem_512 {
 
     /// Encoded ML-KEM-512 ciphertexts.
     pub type Ciphertext = kem::Ciphertext<MlKem512>;
-
-    /// Legacy expanded decapsulation keys. Prefer seeds instead.
-    #[doc(hidden)]
-    #[deprecated(since = "0.3.0", note = "use `Seed` instead")]
-    pub type ExpandedDecapsulationKey = param::ExpandedDecapsulationKey<MlKem512>;
 }
 
 /// ML-KEM-768 is the parameter set for security category 3, corresponding to key search on a block
@@ -162,7 +155,7 @@ pub mod ml_kem_768 {
     use crate::{
         Debug, ParameterSet, U2, U3, U4, U10,
         kem::Kem,
-        param::{self, EncodedUSize, EncodedVSize},
+        param::{EncodedUSize, EncodedVSize},
     };
     use array::sizes::U32;
     use array::typenum::Sum;
@@ -197,11 +190,6 @@ pub mod ml_kem_768 {
 
     /// Encoded ML-KEM-512 ciphertexts.
     pub type Ciphertext = kem::Ciphertext<MlKem768>;
-
-    /// Legacy expanded decapsulation keys. Prefer seeds instead.
-    #[doc(hidden)]
-    #[deprecated(since = "0.3.0", note = "use `Seed` instead")]
-    pub type ExpandedDecapsulationKey = param::ExpandedDecapsulationKey<MlKem768>;
 }
 
 /// ML-KEM-1024 is the parameter set for security category 5, corresponding to key search on a block
@@ -210,7 +198,7 @@ pub mod ml_kem_1024 {
     use crate::{
         Debug, ParameterSet, U2, U4, U5, U11,
         kem::Kem,
-        param::{self, EncodedUSize, EncodedVSize},
+        param::{EncodedUSize, EncodedVSize},
     };
     use array::{sizes::U32, typenum::Sum};
 
@@ -244,11 +232,6 @@ pub mod ml_kem_1024 {
 
     /// Encoded ML-KEM-512 ciphertexts.
     pub type Ciphertext = kem::Ciphertext<MlKem1024>;
-
-    /// Legacy expanded decapsulation keys. Prefer seeds instead.
-    #[doc(hidden)]
-    #[deprecated(since = "0.3.0", note = "use `Seed` instead")]
-    pub type ExpandedDecapsulationKey = param::ExpandedDecapsulationKey<MlKem1024>;
 }
 
 /// An ML-KEM-512 `DecapsulationKey` which provides the ability to generate a new key pair, and
@@ -276,11 +259,22 @@ pub type DecapsulationKey1024 = ml_kem_1024::DecapsulationKey;
 pub type EncapsulationKey1024 = ml_kem_1024::EncapsulationKey;
 
 /// Shared key established by using ML-KEM, returned from both encapsulation and decapsulation.
+///
+/// <div class="warning">
+/// <b>Warning!</b>
+///
+/// This is plain secret material: the RustCrypto KEM traits fix this
+/// return type as a bare array, so it does not redact `Debug` and does
+/// not wipe itself on drop. Wrap it in `Zeroizing` immediately and wipe
+/// the original array once copied.
+/// </div>
 pub type SharedKey = Array<u8, U32>;
 
 #[cfg(test)]
 #[cfg(feature = "getrandom")]
 mod test {
+    extern crate alloc;
+
     use super::*;
     use crate::{MlKem512, MlKem768, MlKem1024, param::KemParams};
     use ::kem::{Encapsulate, Generate, InvalidKey, TryDecapsulate};
@@ -310,12 +304,12 @@ mod test {
         P: KemParams,
     {
         let mut rng = UnwrapErr(SysRng);
-        let mut seed = Seed::default();
-        rng.try_fill_bytes(&mut seed).unwrap();
+        let mut seed_bytes = [0u8; 64];
+        rng.try_fill_bytes(&mut seed_bytes).unwrap();
 
-        let dk = DecapsulationKey::<P>::from_seed(seed.clone());
+        let dk = DecapsulationKey::<P>::from_seed(Seed::from_bytes(seed_bytes));
         let seed_encoded = dk.to_seed().unwrap();
-        assert_eq!(seed, seed_encoded);
+        assert_eq!(seed_encoded.expose_bytes(), &seed_bytes);
 
         let ek_original = dk.encapsulation_key();
         let ek_encoded = ek_original.to_bytes();
@@ -330,15 +324,16 @@ mod test {
         seed_test::<MlKem1024>();
     }
 
-    #[allow(deprecated)]
     fn expanded_key_test<P>()
     where
         P: KemParams,
     {
         let mut rng = UnwrapErr(SysRng);
         let dk_original = DecapsulationKey::<P>::generate_from_rng(&mut rng);
-        let dk_encoded = dk_original.to_expanded_bytes();
-        let dk_decoded = DecapsulationKey::from_expanded_bytes(&dk_encoded).unwrap();
+        let mut dk_encoded = alloc::vec![0u8; P::DecapsulationKeySize::USIZE];
+        dk_original.write_expanded_bytes_for_trusted_backend(&mut dk_encoded);
+        let dk_decoded =
+            DecapsulationKey::from_expanded_bytes_for_trusted_backend(&dk_encoded).unwrap();
         assert_eq!(dk_original, dk_decoded);
     }
 
@@ -356,16 +351,15 @@ mod test {
         let mut rng = UnwrapErr(SysRng);
         let dk_original = DecapsulationKey::<P>::generate_from_rng(&mut rng);
 
-        #[allow(deprecated)]
-        let mut dk_encoded = dk_original.to_expanded_bytes();
+        let mut dk_encoded = alloc::vec![0u8; P::DecapsulationKeySize::USIZE];
+        dk_original.write_expanded_bytes_for_trusted_backend(&mut dk_encoded);
 
         // Corrupt the hash value
         let hash_offset = P::NttVectorSize::USIZE + P::EncryptionKeySize::USIZE;
         dk_encoded[hash_offset] ^= 0xFF;
 
-        #[allow(deprecated)]
         let dk_decoded: Result<DecapsulationKey<P>, InvalidKey> =
-            DecapsulationKey::from_expanded_bytes(&dk_encoded);
+            DecapsulationKey::from_expanded_bytes_for_trusted_backend(&dk_encoded);
 
         assert!(dk_decoded.is_err());
     }

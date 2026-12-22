@@ -22,6 +22,27 @@
   zeroization.
 - Windows vault replacement remains atomic/write-through; it does not claim
   power-loss parity with Unix parent-directory fsync.
+- ML-KEM/ML-DSA seeds are redacted, non-`Clone`/`Copy`, zeroizing
+  newtypes (`Seed::from_bytes` / `seed.expose_bytes()`) instead of plain
+  array aliases whose `Debug` printed the full seed; `zeroize` is now a
+  mandatory dependency of both crates so this holds without default
+  features. The RustCrypto `KeyInit`/`KeyExport` trait signatures keep
+  the plain array type for interoperability and are documented as a
+  deliberate raw export; `SharedKey` likewise remains a plain trait
+  return, and core now wipes the original array after wrapping it.
+  The legacy expanded-key encodings (`ExpandedKeyEncoding`,
+  `from_expanded`/`to_expanded_bytes`, `to_expanded`, per-parameter
+  expanded aliases, public `ExpandedSigningKeyBytes`) were removed
+  from the public API; the expanded byte types are crate-private and
+  not nameable by callers. A doc-hidden, slice-based bridge remains
+  only for the trusted native backend and known-answer tests, with no
+  semver stability and not presented as private or stable API.
+  Controlled secret temporaries (expanded bridge copies, PKCS#8 seed
+  DER) are wiped best-effort, and ML-KEM `from_seed` copies the seed
+  halves directly into the buffers that become key material, with no
+  intermediate plain-array copy left to wipe; the seed itself wipes on
+  drop. This never guarantees physical erasure of copies made by
+  moves, registers, or callees.
 
 ### Changed
 
@@ -37,6 +58,18 @@
   records.
 - Added `fs4` (sync-only, Unix/Windows) for advisory file locks without
   raising the Rust 1.88 MSRV.
+- Breaking Rust API (requires the next release to be a major version,
+  e.g. 5.0.0): `ml_kem::Seed`/`ml_dsa::Seed` are no longer arrays, so
+  `seed.as_slice()`, indexing, `seed.into()`, `Seed::default()`,
+  `Seed::try_from(&[u8])`, seed equality, and seed `Clone`/`Copy` no
+  longer compile. Migrate with `Seed::from_bytes([u8; N])` and
+  `seed.expose_bytes()`; explicit copies are
+  `Seed::from_bytes(*seed.expose_bytes())`. Code that named the
+  `KeyExport::to_bytes()` return type as `Seed` must name
+  `Array<u8, U64>` (ML-KEM) or `Array<u8, U32>` (ML-DSA); generic
+  RustCrypto trait code is unaffected. Expanded-key users must migrate
+  to seeds. Vectors, PKCS#8/DER, on-disk formats, ciphertexts,
+  signatures, and public keys are unchanged.
 
 ## v4.2.0 — Hybrid TLS and classical-crypto inventory (2026-12-11)
 

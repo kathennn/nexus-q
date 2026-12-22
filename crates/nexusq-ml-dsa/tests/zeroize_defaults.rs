@@ -7,7 +7,7 @@
 //! stops compiling when the crate is built with default features only
 //! (CI runs it standalone).
 
-use ml_dsa::{ExpandedSigningKey, MlDsa44, MlDsa65, MlDsa87, SigningKey};
+use ml_dsa::{ExpandedSigningKey, MlDsa44, MlDsa65, MlDsa87, Seed, SigningKey};
 use zeroize::ZeroizeOnDrop;
 
 fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
@@ -20,4 +20,6 @@ fn signing_keys_zeroize_on_drop_with_default_features() {
     assert_zeroize_on_drop::<ExpandedSigningKey<MlDsa44>>();
     assert_zeroize_on_drop::<ExpandedSigningKey<MlDsa65>>();
     assert_zeroize_on_drop::<ExpandedSigningKey<MlDsa87>>();
+    // `Seed` is zeroizing unconditionally (mandatory `zeroize` dep, M4).
+    assert_zeroize_on_drop::<Seed>();
 }

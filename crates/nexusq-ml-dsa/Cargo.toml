@@ -36,7 +36,7 @@ alloc = ["hybrid-array/alloc", "module-lattice/alloc", "pkcs8?/alloc", "signatur
 getrandom = ["common/getrandom", "rand_core"]
 pkcs8 = ["dep:const-oid", "dep:pkcs8"]
 rand_core = ["common/rand_core", "signature/rand_core"]
-zeroize = ["dep:zeroize", "hybrid-array/zeroize", "module-lattice/zeroize"]
+zeroize = ["hybrid-array/zeroize", "module-lattice/zeroize"]
 nexusq-kernels = ["dep:nexusq-kernels"]
 experimental-kernels = ["nexusq-kernels/experimental-avx2"]
 
@@ -48,11 +48,13 @@ module-lattice = { version = "0.2.3", features = ["ctutils"] }
 shake = { version = "0.1", default-features = false }
 signature = { version = "3", default-features = false, features = ["digest"] }
 nexusq-kernels = { version = "4.2.0", optional = true }
+# Mandatory (not feature-gated) so `Seed` is always `ZeroizeOnDrop`,
+# including `--no-default-features` builds (issue #83, finding M4).
+zeroize = { version = "1.8.1", default-features = false }
 
 # optional dependencies
 const-oid = { version = "0.10", features = ["db"], optional = true }
 pkcs8 = { version = "0.11", default-features = false, optional = true }
-zeroize = { version = "1.8.1", optional = true, default-features = false }
 
 [dev-dependencies]
 criterion = "0.7"

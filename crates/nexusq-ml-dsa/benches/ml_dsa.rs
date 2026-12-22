@@ -4,14 +4,11 @@
 #![allow(missing_docs, reason = "benchmarks")]
 
 use criterion::{Criterion, criterion_group, criterion_main};
-use ml_dsa::{
-    B32, ExpandedSigningKey, Generate, Keypair, MlDsa65, Signature, SigningKey, VerifyingKey,
-};
+use ml_dsa::{B32, Generate, Keypair, MlDsa65, Seed, Signature, SigningKey, VerifyingKey};
 
 /// ML-DSA benchmarks.
-#[allow(deprecated)] // TODO(tarcieri): stop using expanded signing keys
 fn criterion_benchmark(c: &mut Criterion) {
-    let xi = B32::generate();
+    let xi = Seed::from_bytes(B32::generate().into());
     let m = B32::generate();
     let ctx = B32::generate();
 
@@ -20,7 +17,6 @@ fn criterion_benchmark(c: &mut Criterion) {
     let vk = kp.verifying_key();
     let sig = sk.sign_deterministic(&m, &ctx).unwrap();
 
-    let sk_bytes = sk.to_expanded();
     let vk_bytes = vk.encode();
     let sig_bytes = sig.encode();
 
@@ -28,7 +24,7 @@ fn criterion_benchmark(c: &mut Criterion) {
     c.bench_function("keygen", |b| {
         b.iter(|| {
             let kp = SigningKey::<MlDsa65>::generate();
-            let _sk_bytes = kp.expanded_key().to_expanded();
+            let _seed = kp.to_seed();
             let _vk_bytes = kp.verifying_key().encode();
         });
     });
@@ -36,8 +32,8 @@ fn criterion_benchmark(c: &mut Criterion) {
     // Signing
     c.bench_function("sign", |b| {
         b.iter(|| {
-            let sk = ExpandedSigningKey::<MlDsa65>::from_expanded(&sk_bytes);
-            let _sig = sk.sign_deterministic(&m, &ctx);
+            let kp = SigningKey::<MlDsa65>::from_seed(&xi);
+            let _sig = kp.expanded_key().sign_deterministic(&m, &ctx);
         });
     });
 

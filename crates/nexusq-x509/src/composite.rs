@@ -453,7 +453,7 @@ mod tests {
         // reconstructs the published public key and, signing being
         // deterministic for both components, both signatures exactly.
         assert_eq!(sk.len(), 64);
-        let ml_seed: ml_dsa::Seed = sk[..32].try_into().unwrap();
+        let ml_seed = ml_dsa::Seed::from_bytes(sk[..32].try_into().unwrap());
         let signer = super::CompositeSigningKey {
             ml_dsa: ml_dsa::SigningKey::<ml_dsa::MlDsa65>::from_seed(&ml_seed),
             ed25519: ed25519_dalek::SigningKey::from_bytes(sk[32..].try_into().unwrap()),

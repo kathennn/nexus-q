@@ -202,11 +202,15 @@ pub trait KemParams: PkeParams {
     );
 }
 
-pub(crate) type DecapsulationKeySize<P> = <P as KemParams>::DecapsulationKeySize;
 pub(crate) type EncapsulationKeySize<P> = <P as PkeParams>::EncryptionKeySize;
 
 /// Serialized decapsulation key after having been expanded from a [`Seed`].
-pub type ExpandedDecapsulationKey<P> = Array<u8, <P as KemParams>::DecapsulationKeySize>;
+///
+/// Crate-private (issue #83, finding M4): the expanded form is not
+/// public API and this type is deliberately not nameable outside the
+/// crate. The trusted-backend bridge speaks in byte slices instead, so
+/// no public signature mentions this alias. Plain secret material.
+pub(crate) type ExpandedDecapsulationKey<P> = Array<u8, <P as KemParams>::DecapsulationKeySize>;
 
 impl<P> KemParams for P
 where

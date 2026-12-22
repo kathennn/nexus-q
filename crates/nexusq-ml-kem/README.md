@@ -23,7 +23,7 @@ nexusq-ml-kem = "4.2.0"
 
 | Feature | Effect |
 |---------|--------|
-| `zeroize` (default) | Decapsulation keys and secret intermediates are wiped on drop (best-effort; not a guarantee of physical memory erasure or of copies inside dependencies). Disabling default features removes this protection. |
+| `zeroize` (default) | Decapsulation keys and secret intermediates are wiped on drop (best-effort; not a guarantee of physical memory erasure or of copies inside dependencies). Disabling default features removes this protection for keys/intermediates; `Seed` always wipes on drop. |
 | `nexusq-kernels` | Only adds the `nexusq-kernels` dependency (`dep:nexusq-kernels`). It does **not** change which arithmetic runs. |
 | `experimental-kernels` | Actually routes NTT, inverse NTT and `MultiplyNTTs` to the `nexusq-kernels` implementations, and uses the SHAKE128 x4 kernel for batched `matrix_sample_ntt` sampling. |
 
@@ -38,3 +38,17 @@ but its implementations are not called. To run the kernels, enable
 `experimental-kernels` is experimental: the kernels are correctness-oriented
 reference code, not a constant-time production implementation (see the
 `nexusq-kernels` README). Do not rely on them for production secrets.
+
+## Secret material
+
+`Seed` is a redacted, non-`Clone`/`Copy`, zeroizing newtype: construct it
+with `Seed::from_bytes([u8; 64])` and read it only via the explicit
+`seed.expose_bytes()`. The RustCrypto trait surface is kept for
+interoperability, so `KeyExport::to_bytes()` still returns the plain
+`Array<u8, U64>` — calling it exports raw secret material that does not
+wipe itself; wrap the result in `Zeroizing` immediately. The same applies
+to `SharedKey`, which the KEM traits return as a plain array. The legacy
+expanded decapsulation-key encoding is no longer public API and its
+type is crate-private (not nameable by callers); use seeds. Controlled
+secret temporaries are wiped best-effort, which never guarantees
+physical erasure of copies made by moves, registers, or callees.

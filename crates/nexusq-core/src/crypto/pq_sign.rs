@@ -7,8 +7,8 @@
 #[cfg(not(feature = "native-backend"))]
 use ml_dsa::MlDsa65;
 use ml_dsa::{
-    KeyExport as _, KeyInit as _, Keypair as _, MlDsa44, MlDsa87, SignatureEncoding as _,
-    Signer as _, Verifier as _,
+    KeyExport as _, Keypair as _, MlDsa44, MlDsa87, Seed, SignatureEncoding as _, Signer as _,
+    Verifier as _,
 };
 use slh_dsa::Shake128f;
 use slh_dsa::{SigningKey as SlhSigningKey, VerifyingKey as SlhVerifyingKey};
@@ -166,7 +166,7 @@ impl MlDsa65KeyPair {
         #[cfg(not(feature = "native-backend"))]
         {
             Ok(Self {
-                signing: ml_dsa::SigningKey::<MlDsa65>::new(&(*seed).into()),
+                signing: ml_dsa::SigningKey::<MlDsa65>::from_seed(&Seed::from_bytes(*seed)),
             })
         }
     }
@@ -201,7 +201,7 @@ impl MlDsa65KeyPair {
         }
         #[cfg(not(feature = "native-backend"))]
         {
-            let signing = ml_dsa::SigningKey::<MlDsa65>::new(&(*seed).into());
+            let signing = ml_dsa::SigningKey::<MlDsa65>::from_seed(&Seed::from_bytes(*seed));
             Ok(Self { signing })
         }
     }
@@ -215,7 +215,7 @@ impl MlDsa65KeyPair {
         }
         #[cfg(not(feature = "native-backend"))]
         {
-            Zeroizing::new(self.signing.to_bytes().as_slice().to_vec())
+            Zeroizing::new(self.signing.as_seed().expose_bytes().to_vec())
         }
     }
 
@@ -308,7 +308,7 @@ macro_rules! ml_dsa_key_pair {
                 let mut seed = Zeroizing::new([0u8; 32]);
                 getrandom::fill(seed.as_mut()).map_err(|_| PqSignError::Randomness)?;
                 Ok(Self {
-                    signing: ml_dsa::SigningKey::<$params>::new(&(*seed).into()),
+                    signing: ml_dsa::SigningKey::<$params>::from_seed(&Seed::from_bytes(*seed)),
                 })
             }
             /// Reconstruct from the 32-byte FIPS signing seed.
@@ -316,13 +316,13 @@ macro_rules! ml_dsa_key_pair {
                 let seed: Zeroizing<[u8; 32]> =
                     Zeroizing::new(bytes.try_into().map_err(|_| PqSignError::InvalidKey)?);
                 Ok(Self {
-                    signing: ml_dsa::SigningKey::<$params>::new(&(*seed).into()),
+                    signing: ml_dsa::SigningKey::<$params>::from_seed(&Seed::from_bytes(*seed)),
                 })
             }
             /// Return the signing seed as zeroizing bytes.
             #[must_use]
             pub fn secret_key(&self) -> Zeroizing<Vec<u8>> {
-                Zeroizing::new(self.signing.to_bytes().as_slice().to_vec())
+                Zeroizing::new(self.signing.as_seed().expose_bytes().to_vec())
             }
             /// Return the encoded public key.
             #[must_use]
@@ -462,7 +462,7 @@ mod tests {
     #[cfg(feature = "native-backend")]
     #[test]
     fn native_ml_dsa_signatures_interoperate_with_rustcrypto() {
-        use ml_dsa::{KeyInit as _, MlDsa65, SignatureEncoding as _, Signer as _, Verifier as _};
+        use ml_dsa::{MlDsa65, Seed, SignatureEncoding as _, Signer as _, Verifier as _};
 
         let pair = MlDsa65KeyPair::generate();
         let message = b"native-rustcrypto-interoperability";
@@ -480,7 +480,7 @@ mod tests {
         let encoded_seed = pair.secret_key();
         let seed: Zeroizing<[u8; ML_DSA_65_SECRET_KEY_LEN]> =
             Zeroizing::new(encoded_seed.as_slice().try_into().unwrap());
-        let rustcrypto_signing = ml_dsa::SigningKey::<MlDsa65>::new(&(*seed).into());
+        let rustcrypto_signing = ml_dsa::SigningKey::<MlDsa65>::from_seed(&Seed::from_bytes(*seed));
         let rustcrypto_signature = rustcrypto_signing
             .try_sign(message)
             .unwrap()

@@ -156,8 +156,13 @@ pub(crate) type EncodedT0<P> = Array<u8, <P as SigningKeyParams>::T0Size>;
 
 pub(crate) type SigningKeySize<P> = <P as SigningKeyParams>::SigningKeySize;
 
-/// A signing key encoded as a byte array
-pub type ExpandedSigningKeyBytes<P> = Array<u8, SigningKeySize<P>>;
+/// A signing key encoded as a byte array.
+///
+/// Crate-private (issue #83, finding M4): the expanded form is not
+/// public API and this type is deliberately not nameable outside the
+/// crate. The trusted-backend bridge speaks in byte slices instead, so
+/// no public signature mentions this alias. Plain secret material.
+pub(crate) type ExpandedSigningKeyBytes<P> = Array<u8, SigningKeySize<P>>;
 
 impl<P> SigningKeyParams for P
 where
