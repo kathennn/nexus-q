@@ -22,7 +22,7 @@ fn criterion_benchmark(c: &mut Criterion) {
     });
 
     let (dk, ek) = MlKem768::generate_keypair_from_rng(&mut rng);
-    let dk_bytes = dk.to_seed().unwrap();
+    let dk_bytes = dk.to_bytes();
     let ek_bytes = ek.to_bytes();
     let ek = <MlKem768 as Kem>::EncapsulationKey::new(&ek_bytes).unwrap();
 

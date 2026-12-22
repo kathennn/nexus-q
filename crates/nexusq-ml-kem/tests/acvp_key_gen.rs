@@ -59,7 +59,7 @@ fn suite_path() -> PathBuf {
 /// Verify one keyGen group against a concrete decapsulation key type.
 ///
 /// The ACVP `dk` is the expanded decapsulation key, so the comparison goes
-/// through the deprecated-but-public expanded encoding; the seed-based
+/// through the doc-hidden trusted-backend expanded bridge; the seed-based
 /// `from_seed` constructor remains the only key-generation path exercised.
 macro_rules! verify_group {
     ($dk_ty:ty, $group:expr) => {{
@@ -73,7 +73,7 @@ macro_rules! verify_group {
             let mut seed_bytes = [0u8; 64];
             seed_bytes[..32].copy_from_slice(&tc.d);
             seed_bytes[32..].copy_from_slice(&tc.z);
-            let dk = <$dk_ty>::from_seed(Seed::from(seed_bytes));
+            let dk = <$dk_ty>::from_seed(Seed::from_bytes(seed_bytes));
 
             assert_eq!(
                 dk.encapsulation_key().to_bytes().as_slice(),
@@ -83,11 +83,7 @@ macro_rules! verify_group {
 
             // ACVP serializes dk in the legacy expanded form; compare against
             // the expanded encoding of the seed-derived key.
-            #[allow(deprecated)]
-            let expanded = {
-                use ml_kem::ExpandedKeyEncoding;
-                dk.to_expanded_bytes()
-            };
+            let expanded = dk.to_expanded_bytes_for_trusted_backend();
             assert_eq!(
                 expanded.as_slice(),
                 tc.dk.as_slice(),

@@ -16,7 +16,7 @@ pub use const_oid::AssociatedOid;
 pub use ::pkcs8::{EncodePrivateKey, EncodePublicKey};
 
 use crate::{
-    DecapsulationKey, EncapsulationKey, MlKem512, MlKem768, MlKem1024,
+    DecapsulationKey, EncapsulationKey, MlKem512, MlKem768, MlKem1024, Seed,
     param::{EncapsulationKeySize, KemParams},
     pke::EncryptionKey,
 };
@@ -164,7 +164,7 @@ where
         let seed_der = SeedString {
             tag_mode: TagMode::Implicit,
             tag_number: SEED_TAG_NUMBER,
-            value: OctetStringRef::new(&seed)?,
+            value: OctetStringRef::new(seed.expose_bytes())?,
         }
         .to_der()?;
 
@@ -190,13 +190,13 @@ where
         let mut reader = SliceReader::new(private_key_info_ref.private_key.as_bytes())?;
         let seed_string = SeedString::decode_implicit(&mut reader, SEED_TAG_NUMBER)?
             .ok_or(pkcs8::KeyError::Invalid)?;
-        let seed = seed_string
+        let seed_bytes: [u8; 64] = seed_string
             .value
             .as_bytes()
             .try_into()
             .map_err(|_| pkcs8::KeyError::Invalid)?; // TODO(tarcieri): more specific error
         reader.finish()?;
 
-        Ok(Self::from_seed(seed))
+        Ok(Self::from_seed(Seed::from_bytes(seed_bytes)))
     }
 }

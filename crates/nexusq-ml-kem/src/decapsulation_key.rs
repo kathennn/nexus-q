@@ -1,12 +1,12 @@
 use crate::{
     B32, EncapsulationKey, Seed, SharedKey,
     crypto::{G, J},
-    param::{DecapsulationKeySize, ExpandedDecapsulationKey, KemParams},
+    param::{ExpandedDecapsulationKey, KemParams},
     pke::{DecryptionKey, EncryptionKey},
     wipe,
 };
 use array::{
-    Array, ArraySize,
+    Array,
     sizes::{U32, U64},
 };
 use core::fmt;
@@ -107,22 +107,28 @@ where
     /// Create a [`DecapsulationKey`] instance from a 64-byte random seed value.
     #[inline]
     #[must_use]
-    pub fn from_seed(mut seed: Seed) -> Self {
-        let (d, z) = seed.split();
-        // The owned seed copy is redundant once split (#83, M5).
-        wipe(&mut seed);
+    pub fn from_seed(seed: Seed) -> Self {
+        // `d`/`z` are copied out of the seed; the seed itself wipes on
+        // drop at the end of this function (#83, M4/M5).
+        let (d, z) = Array::<u8, U64>::from(*seed.expose_bytes()).split();
         Self::generate_deterministic(d, z)
     }
 
-    /// Initialize a [`DecapsulationKey`] from the serialized expanded key form.
+    /// Initialize a [`DecapsulationKey`] from the serialized expanded key
+    /// form, with full validation.
     ///
-    /// Note that this form is deprecated in practice; use [`DecapsulationKey::from_seed`].
-    /// See [`ExpandedKeyEncoding`] for more information.
+    /// Not public API: the expanded form is a legacy serialization and
+    /// its public export was removed (issue #83, finding M4). This
+    /// doc-hidden bridge exists only for the trusted native backend and
+    /// for known-answer tests that import expanded vectors; it carries
+    /// no semver stability. Prefer [`DecapsulationKey::from_seed`].
     ///
     /// # Errors
     /// - Returns [`InvalidKey`] in the event the expanded key failed validation
-    #[deprecated(since = "0.3.0", note = "use `DecapsulationKey::from_seed` instead")]
-    pub fn from_expanded(enc: &ExpandedDecapsulationKey<P>) -> Result<Self, InvalidKey> {
+    #[doc(hidden)]
+    pub fn from_expanded_bytes_for_trusted_backend(
+        enc: &ExpandedDecapsulationKey<P>,
+    ) -> Result<Self, InvalidKey> {
         let (dk_pke, ek_pke, h, z) = P::split_dk(enc);
         // Guard first: early returns below must wipe the temporary `z` copy.
         let z = TemporaryZ::new(z);
@@ -202,7 +208,22 @@ where
     #[inline]
     #[must_use]
     pub fn to_seed(&self) -> Option<Seed> {
-        self.d.as_ref().map(|d| d.concat(*self.z))
+        self.d.as_ref().map(|d| Seed::from_array(d.concat(*self.z)))
+    }
+
+    /// Serialize to the legacy expanded form for the trusted native
+    /// backend bridge.
+    ///
+    /// Not public API (see
+    /// [`DecapsulationKey::from_expanded_bytes_for_trusted_backend`]):
+    /// the result is plain secret material that does not wipe itself;
+    /// wrap it in `Zeroizing` immediately.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn to_expanded_bytes_for_trusted_backend(&self) -> ExpandedDecapsulationKey<P> {
+        let dk_pke = self.dk_pke.to_bytes();
+        let ek = self.ek.to_bytes();
+        P::concat_dk(dk_pke, ek, self.ek.h(), *self.z)
     }
 
     /// Get the [`EncapsulationKey`] which corresponds to this [`DecapsulationKey`].
@@ -330,75 +351,44 @@ where
     type KeySize = U64;
 }
 
-/// Initialize [`DecapsulationKey`] from a 64-byte uniformly random [`Seed`] value.
+/// Initialize [`DecapsulationKey`] from a 64-byte uniformly random seed
+/// value. The RustCrypto trait fixes the input as the plain
+/// `Array<u8, U64>`; prefer [`DecapsulationKey::from_seed`] with the
+/// redacted [`Seed`] newtype where the trait is not required.
 impl<P> KeyInit for DecapsulationKey<P>
 where
     P: KemParams,
 {
     #[inline]
-    fn new(seed: &Seed) -> Self {
-        Self::from_seed(*seed)
+    fn new(seed: &Array<u8, U64>) -> Self {
+        Self::from_seed(Seed::from_array(*seed))
     }
 }
 
-/// Serialize the 64-byte [`Seed`] value used to initialize this [`DecapsulationKey`].
+/// Serialize the 64-byte seed value used to initialize this
+/// [`DecapsulationKey`].
+///
+/// <div class="warning">
+/// <b>Warning!</b>
+///
+/// Calling `to_bytes()` exports raw secret material as a plain array
+/// that does not wipe itself (the RustCrypto trait fixes this return
+/// type). Wrap the result in `Zeroizing` immediately. Prefer
+/// [`DecapsulationKey::to_seed`], which returns the redacted,
+/// zeroizing [`Seed`] newtype.
+/// </div>
 ///
 /// # Panics
-/// If this [`DecapsulationKey`] was initialized using legacy expanded key support
-/// (see [`ExpandedKeyEncoding`]).
+/// If this [`DecapsulationKey`] was initialized from the expanded form
+/// and therefore has no seed.
 impl<P> KeyExport for DecapsulationKey<P>
 where
     P: KemParams,
 {
-    fn to_bytes(&self) -> Seed {
-        self.to_seed().expect("should be initialized from a seed")
-    }
-}
-
-/// DEPRECATED: support for encoding and decoding [`DecapsulationKey`]s in the legacy expanded form,
-/// as opposed to the more widely adopted [`Seed`] form.
-///
-/// The expanded encoding format is problematic for several reasons, notably they need to validated
-/// whereas generation from seeds is always correct, meaning there is no performance advantage to
-/// using them, only additional complexity.
-///
-/// They are significantly larger than seeds (which are 64-bytes) and their sizes vary depending on
-/// security level whereas the size of a seed is constant:
-/// - ML-KEM-512: 1632 bytes
-/// - ML-KEM-768: 2400 bytes
-/// - ML-KEM-1024: 3168 bytes
-///
-/// Many ML-KEM libraries have dropped support for this format entirely.
-#[deprecated(since = "0.3.0", note = "use `DecapsulationKey::from_seed` instead")]
-pub trait ExpandedKeyEncoding: Sized {
-    /// The size of an expanded decapsulation key.
-    type EncodedSize: ArraySize;
-
-    /// Parse a [`DecapsulationKey`] from its legacy expanded form.
-    ///
-    /// # Errors
-    /// - If the key fails to validate successfully.
-    fn from_expanded_bytes(enc: &Array<u8, Self::EncodedSize>) -> Result<Self, InvalidKey>;
-
-    /// Serialize a [`DecapsulationKey`] to its legacy expanded form.
-    fn to_expanded_bytes(&self) -> Array<u8, Self::EncodedSize>;
-}
-
-#[allow(deprecated)]
-impl<P> ExpandedKeyEncoding for DecapsulationKey<P>
-where
-    P: KemParams,
-{
-    type EncodedSize = DecapsulationKeySize<P>;
-
-    fn from_expanded_bytes(expanded: &ExpandedDecapsulationKey<P>) -> Result<Self, InvalidKey> {
-        Self::from_expanded(expanded)
-    }
-
-    fn to_expanded_bytes(&self) -> ExpandedDecapsulationKey<P> {
-        let dk_pke = self.dk_pke.to_bytes();
-        let ek = self.ek.to_bytes();
-        P::concat_dk(dk_pke, ek, self.ek.h(), *self.z)
+    fn to_bytes(&self) -> Array<u8, U64> {
+        self.to_seed()
+            .expect("should be initialized from a seed")
+            .to_array()
     }
 }
 
@@ -417,7 +407,7 @@ mod debug_redaction_test {
         let mut seed = [0u8; 64];
         seed[..32].fill(0xA5);
         seed[32..].fill(0x5A);
-        seed.into()
+        Seed::from_bytes(seed)
     }
 
     fn assert_redacted<P>()
@@ -458,11 +448,23 @@ mod debug_redaction_test {
         }
 
         // Expanded form (`d` is `None`; `z` and `s_hat` must still not print).
-        #[allow(deprecated)]
-        let expanded = dk.to_expanded_bytes();
+        let expanded = dk.to_expanded_bytes_for_trusted_backend();
         let dk_expanded = DecapsulationKey::<P>::from_generated_expanded_bytes(&expanded);
         assert_eq!(format!("{dk_expanded:?}"), "DecapsulationKey { .. }");
         assert_eq!(format!("{dk_expanded:#?}"), "DecapsulationKey { .. }");
+
+        // The seed itself is redacted too (#83, M4): `to_seed()` must not
+        // reintroduce the plain-array `Debug` leak.
+        let seed = dk.to_seed().unwrap();
+        assert_eq!(format!("{seed:?}"), "Seed([REDACTED])");
+        assert_eq!(format!("{seed:#?}"), "Seed([REDACTED])");
+        assert_eq!(seed.expose_bytes()[..32], [0xA5; 32]);
+        assert_eq!(seed.expose_bytes()[32..], [0x5A; 32]);
+
+        // The trait export is deliberately plain and documented as such:
+        // this canary fixes that known limit instead of hiding it.
+        let exported = dk.to_bytes();
+        assert_eq!(exported.as_slice(), seed.expose_bytes().as_slice());
 
         // The public encapsulation key is public material and keeps its
         // informative `Debug` output.

@@ -8,8 +8,9 @@
 //! full projections (same file names) to run the complete suite, as the
 //! weekly `acvp-kat-weekly` workflow does.
 //!
-//! Key material is always imported through the validating public
-//! constructors (`EncapsulationKey::new`, `DecapsulationKey::from_expanded`);
+//! Key material is always imported through the validating constructors
+//! (`EncapsulationKey::new`, and the doc-hidden validated expanded-key
+//! bridge for the expanded ACVP form);
 //! the `from_generated_*` paths bypass FIPS 203 §7.2 validation and are never
 //! used here.
 //!
@@ -105,8 +106,7 @@ macro_rules! verify_group {
                         .unwrap_or_else(|_| panic!("{at}: malformed dk length"));
                     // Validating expanded-key import (FIPS 203 §7.2 checks the
                     // embedded H(ek)); must succeed for these well-formed keys.
-                    #[allow(deprecated)]
-                    let dk = <$dk_ty>::from_expanded(&dk_bytes)
+                    let dk = <$dk_ty>::from_expanded_bytes_for_trusted_backend(&dk_bytes)
                         .unwrap_or_else(|_| panic!("{at}: validating import rejected a valid dk"));
                     let c = Ciphertext::<$kem>::try_from(tc.c.as_slice())
                         .unwrap_or_else(|_| panic!("{at}: malformed ciphertext length"));
@@ -137,8 +137,7 @@ macro_rules! verify_group {
                 "decapsulationKeyCheck" => {
                     let dk_bytes = ExpandedDecapsulationKey::<$kem>::try_from(tc.dk.as_slice())
                         .unwrap_or_else(|_| panic!("{at}: malformed dk length"));
-                    #[allow(deprecated)]
-                    let result = <$dk_ty>::from_expanded(&dk_bytes);
+                    let result = <$dk_ty>::from_expanded_bytes_for_trusted_backend(&dk_bytes);
                     assert_eq!(
                         result.is_ok(),
                         test_passed(),

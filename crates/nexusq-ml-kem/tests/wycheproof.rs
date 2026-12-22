@@ -1,8 +1,6 @@
 //! Test against the Wycheproof test vectors.
 
 use array::{Array, ArraySize};
-#[allow(deprecated)]
-use ml_kem::ExpandedKeyEncoding;
 use ml_kem::{
     FromSeed, MlKem512, MlKem768, MlKem1024,
     kem::{Decapsulate, KeyExport, TryKeyInit},
@@ -158,10 +156,7 @@ macro_rules! mlkem_keygen_seed_test {
 
                     let (dk, ek) = $kem::from_seed(&test_seed);
 
-                    #[allow(deprecated)]
-                    {
-                        assert_eq!(test_dk, dk.to_expanded_bytes());
-                    }
+                    assert_eq!(test_dk, dk.to_expanded_bytes_for_trusted_backend());
 
                     assert_eq!(test.ek.as_slice(), ek.to_bytes().as_slice());
                 }
@@ -215,7 +210,7 @@ macro_rules! mlkem_encaps_test {
 }
 
 macro_rules! mlkem_decaps_test {
-    ($name:ident, $json_file:expr, $kem_module:ident) => {
+    ($name:ident, $json_file:expr, $kem:ident, $kem_module:ident) => {
         #[test]
         fn $name() {
             let tests = load_json_file!($json_file);
@@ -229,13 +224,10 @@ macro_rules! mlkem_decaps_test {
                 for test in &group.tests {
                     println!("Test #{} ({:?})", test.id, &test.result);
 
-                    #[allow(deprecated)]
-                    use ml_kem::$kem_module::{
-                        Ciphertext, DecapsulationKey, ExpandedDecapsulationKey,
-                    };
+                    use ml_kem::ExpandedDecapsulationKey;
+                    use ml_kem::$kem_module::{Ciphertext, DecapsulationKey};
 
-                    #[allow(deprecated)]
-                    let test_dk: ExpandedDecapsulationKey =
+                    let test_dk: ExpandedDecapsulationKey<$kem> =
                         match decode_optional_hex(&test.dk, "dk") {
                             Some(dk) => dk,
                             None => {
@@ -247,8 +239,8 @@ macro_rules! mlkem_decaps_test {
                             }
                         };
 
-                    #[allow(deprecated)]
-                    let dk_result = DecapsulationKey::from_expanded(&test_dk);
+                    let dk_result =
+                        DecapsulationKey::from_expanded_bytes_for_trusted_backend(&test_dk);
                     if dk_result.is_err() {
                         assert_eq!(test.result, ExpectedResult::Invalid);
                         continue;
@@ -298,16 +290,19 @@ mlkem_keygen_seed_test!(
 mlkem_decaps_test!(
     mlkem_512_semi_expanded_decaps_test,
     "mlkem_512_semi_expanded_decaps_test.json",
+    MlKem512,
     ml_kem_512
 );
 mlkem_decaps_test!(
     mlkem_768_semi_expanded_decaps_test,
     "mlkem_768_semi_expanded_decaps_test.json",
+    MlKem768,
     ml_kem_768
 );
 mlkem_decaps_test!(
     mlkem_1024_semi_expanded_decaps_test,
     "mlkem_1024_semi_expanded_decaps_test.json",
+    MlKem1024,
     ml_kem_1024
 );
 

@@ -206,6 +206,11 @@ pub(crate) type DecapsulationKeySize<P> = <P as KemParams>::DecapsulationKeySize
 pub(crate) type EncapsulationKeySize<P> = <P as PkeParams>::EncryptionKeySize;
 
 /// Serialized decapsulation key after having been expanded from a [`Seed`].
+///
+/// Not public API: re-exported doc-hidden only so the trusted native
+/// backend bridge signatures can name it (issue #83, finding M4). Plain
+/// secret material; no semver stability.
+#[doc(hidden)]
 pub type ExpandedDecapsulationKey<P> = Array<u8, <P as KemParams>::DecapsulationKeySize>;
 
 impl<P> KemParams for P
