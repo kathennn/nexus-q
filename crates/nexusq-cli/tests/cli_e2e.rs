@@ -137,6 +137,26 @@ fn vault_create_and_status_roundtrip() {
 }
 
 #[test]
+fn vault_create_rejects_empty_and_short_password_file() {
+    let dir = TempDir::new().unwrap();
+    for contents in ["", "short"] {
+        let pw = write_password(dir.path(), "pw.txt", contents);
+        let out = run_in(
+            dir.path(),
+            &[
+                "vault",
+                "create",
+                "test.nqv",
+                "--password-file",
+                pw.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(code_of(&out), 2, "contents {contents:?} must be usage");
+        assert!(!dir.path().join("test.nqv").exists());
+    }
+}
+
+#[test]
 fn vault_status_missing_file_exits_io() {
     let dir = TempDir::new().unwrap();
     let out = run_in(dir.path(), &["vault", "status", "missing.nqv"]);
@@ -146,8 +166,8 @@ fn vault_status_missing_file_exits_io() {
 #[test]
 fn wrong_password_exits_authentication() {
     let dir = TempDir::new().unwrap();
-    let good = write_password(dir.path(), "good.txt", "right");
-    let bad = write_password(dir.path(), "bad.txt", "wrong");
+    let good = write_password(dir.path(), "good.txt", "right-password");
+    let bad = write_password(dir.path(), "bad.txt", "wrong-password");
 
     let create = run_in(
         dir.path(),
