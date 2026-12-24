@@ -2,7 +2,8 @@
 """Check relative Markdown links in the contributor and user documentation.
 
 Standard library only; no network access. Scans README.md, CONTRIBUTING.md,
-SUPPORT.md and docs/user/**/*.md. Relative links must resolve from the
+SUPPORT.md, docs/user/**/*.md and README.md files under bindings/. Relative
+links must resolve from the
 Markdown file that contains them (including paths with spaces, percent-encoded
 targets, <angle-bracket> destinations and destinations with one level of
 balanced parentheses, e.g. docs/guide(v2).md). External URLs, anchors and
@@ -43,6 +44,18 @@ def scope_files(root: Path) -> list[str]:
     docs = root / SCOPE_DIR
     if docs.is_dir():
         files.extend(sorted(p.relative_to(root).as_posix() for p in docs.rglob("*.md") if p.is_file()))
+    bindings = root / "bindings"
+    if bindings.is_dir():
+        files.extend(
+            sorted(
+                p.relative_to(root).as_posix()
+                for p in bindings.rglob("README.md")
+                if p.is_file()
+                and not {"node_modules", "target", "vendor"}.intersection(
+                    p.relative_to(bindings).parts
+                )
+            )
+        )
     return files
 
 

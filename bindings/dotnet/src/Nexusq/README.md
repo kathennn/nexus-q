@@ -1,7 +1,7 @@
 # NEXUS-Q .NET SDK
 
 C# / .NET bindings for NEXUS-Q. A thin wrapper over the
-[C SDK](../../crates/nexusq-c) using P/Invoke. It does not reimplement
+[C SDK](../../../../crates/nexusq-c) using P/Invoke. It does not reimplement
 anything: every call goes through `libnexusq`.
 
 ## Requirements

@@ -79,6 +79,17 @@ class CheckDocLinksTest(unittest.TestCase):
             self.assertEqual(proc.returncode, 1)
             self.assertIn("docs/user/sub/page.md:1 -> missing target: ../nope.md#frag", proc.stderr)
 
+    def test_nested_binding_readme_links_are_checked_except_vendor(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            binding = "bindings/dotnet/src/Nexusq/README.md"
+            self.write(root, binding, "Broken: [C SDK](../../crates/nexusq-c)\n")
+            self.write(root, "bindings/dotnet/vendor/README.md", "[Ignored](missing.md)\n")
+            proc = self.run_checker(root)
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn(f"{binding}:1 -> missing target: ../../crates/nexusq-c", proc.stderr)
+            self.assertNotIn("vendor/README.md", proc.stderr)
+
     def test_broken_link_with_spaces_fails(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
