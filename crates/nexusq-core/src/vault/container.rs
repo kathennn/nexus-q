@@ -99,6 +99,12 @@ pub enum VaultError {
     #[error("wrong password")]
     WrongPassword,
 
+    /// An empty password was supplied where a new vault password is
+    /// being set. An empty password is public knowledge, so a vault
+    /// created with one would be protected by the KDF cost alone.
+    #[error("password must not be empty")]
+    EmptyPassword,
+
     /// The vault file is malformed or truncated.
     #[error("vault file is corrupted: {0}")]
     Corrupt(&'static str),
@@ -667,11 +673,20 @@ impl Vault {
     /// Returns an error if the file cannot be written, if the password
     /// derivation fails, or if randomness is unavailable. If the file
     /// already exists, the operation fails with [`VaultError::Io`].
+    /// An empty `password` is rejected with
+    /// [`VaultError::EmptyPassword`] before any file is created; no
+    /// minimum length beyond that is enforced here, so length policy
+    /// remains the caller's (the CLI enforces one). Unlocking an
+    /// existing vault is unaffected, so vaults created before this
+    /// check can still be opened.
     pub fn create(
         path: impl AsRef<Path>,
         password: &[u8],
         label: Option<String>,
     ) -> Result<Self, VaultError> {
+        if password.is_empty() {
+            return Err(VaultError::EmptyPassword);
+        }
         let path = path.as_ref().to_path_buf();
         // KDF and body construction happen before taking the lock so
         // the exclusive section stays short.
@@ -3853,6 +3868,15 @@ mod tests {
         Vault::create(&path, b"a", None).unwrap();
         let err = Vault::create(&path, b"b", None).unwrap_err();
         assert!(matches!(err, VaultError::Io(_)));
+    }
+
+    #[test]
+    fn create_rejects_empty_password() {
+        let dir = TempDir::new().unwrap();
+        let path = temp_path(&dir, "test.nqv");
+        let err = Vault::create(&path, b"", None).unwrap_err();
+        assert!(matches!(err, VaultError::EmptyPassword));
+        assert!(!path.exists(), "no vault file may be created");
     }
 
     #[test]
