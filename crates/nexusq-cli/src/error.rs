@@ -73,6 +73,7 @@ impl From<VaultError> for CliError {
     fn from(err: VaultError) -> Self {
         match err {
             VaultError::WrongPassword => Self::Authentication(err.to_string()),
+            VaultError::EmptyPassword => Self::Usage(err.to_string()),
             VaultError::Io(_) => Self::Io(err.to_string()),
             VaultError::Audit(_) => Self::Integrity(err.to_string()),
             VaultError::PolicyDenied(_) | VaultError::StateDenied { .. } => {
@@ -133,6 +134,12 @@ mod tests {
     fn wrong_password_maps_to_authentication() {
         let err: CliError = VaultError::WrongPassword.into();
         assert_eq!(err.exit_code(), exit_codes::AUTHENTICATION);
+    }
+
+    #[test]
+    fn empty_password_maps_to_usage() {
+        let err: CliError = VaultError::EmptyPassword.into();
+        assert_eq!(err.exit_code(), exit_codes::USAGE);
     }
 
     #[test]
