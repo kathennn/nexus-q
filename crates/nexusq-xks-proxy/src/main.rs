@@ -130,7 +130,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!(%addr, "NEXUS-Q XKS proxy listening behind the configured TLS boundary");
-    axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await?;
     Ok(())
 }
 
@@ -150,7 +154,8 @@ fn bind_address(
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             "non-loopback trusted proxy mode requires NEXUSQ_XKS_TRUSTED_PROXY_IPS",
-        ).into());
+        )
+        .into());
     }
     Ok(addr)
 }
@@ -159,9 +164,9 @@ fn parse_trusted_proxy_ips() -> Result<HashSet<IpAddr>, Box<dyn Error>> {
     match env::var("NEXUSQ_XKS_TRUSTED_PROXY_IPS") {
         Ok(value) => parse_trusted_proxy_ips_value(&value),
         Err(env::VarError::NotPresent) => Ok(HashSet::new()),
-        Err(env::VarError::NotUnicode(_)) => Err(
-            std::io::Error::other("NEXUSQ_XKS_TRUSTED_PROXY_IPS must be valid UTF-8").into(),
-        ),
+        Err(env::VarError::NotUnicode(_)) => {
+            Err(std::io::Error::other("NEXUSQ_XKS_TRUSTED_PROXY_IPS must be valid UTF-8").into())
+        }
     }
 }
 
