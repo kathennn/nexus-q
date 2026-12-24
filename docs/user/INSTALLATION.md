@@ -26,13 +26,22 @@ Previously published packages for Go, Java, Kotlin, PHP, Ruby, TypeScript/Node.j
 Requirements:
 
 - Rust 1.88 or newer for v4.2.0 (`rust-version = "1.88"` in the release-tag `Cargo.toml`). The Rust 1.88.0 MSRV pipeline passed on the exact release commit: [CI run 40458251043](https://github.com/lecodev-26/nexus-q/actions/runs/40458251043).
-- Git.
+- Git and a compiler toolchain for the selected target. On Ubuntu, install `build-essential`, `cmake`, and `pkg-config` for native builds.
+- For a **full workspace** build, install the OpenSSL development files for the target. On Ubuntu, install `libssl-dev` (the OpenSSL command-line program alone does not provide `openssl.pc` or the headers).
 
-Build:
+To build just the CLI and server without the optional PKI workspace members:
 
-    cargo build --workspace --release
+```bash
+cargo build --locked --release -p nexusq-cli -p nexusq-server
+```
 
-The resulting binaries are target/release/nexusq and target/release/nexusq-server.
+Add `-p nexusq-c` if you also need the C SDK. To build every workspace member after installing the extra prerequisites:
+
+```bash
+cargo build --locked --workspace --release
+```
+
+The resulting binaries are `target/release/nexusq` and `target/release/nexusq-server`.
 
 ## Release archive
 

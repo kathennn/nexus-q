@@ -445,11 +445,11 @@ The v1.0 engineering baseline is complete and intentionally frozen. The final CI
 
 ## Quick start
 
-From the repository root, with Rust 1.88+ installed:
+From the repository root, with Rust 1.88+ and the [source-build prerequisites](docs/user/INSTALLATION.md#from-source) installed:
 
 ```bash
-# build the workspace
-cargo build --workspace --release
+# build the CLI and server
+cargo build --locked --release -p nexusq-cli -p nexusq-server
 
 # create and inspect a vault
 ./target/release/nexusq vault create ./example.nqv
@@ -466,10 +466,10 @@ cargo build --workspace --release
 
 For development, `cargo build` and `cargo test` work as usual, and the CLI binary is at `target/debug/nexusq`. To build for RISC-V see [`docs/CROSS_COMPILE.md`](docs/CROSS_COMPILE.md). The signing-key example above explicitly uses Ed25519 (classical, not post-quantum); see [`docs/user/CLI.md`](docs/user/CLI.md) for the CLI-supported algorithms and do not infer that every library-level ML-KEM/ML-DSA operation is exposed through the same CLI workflow. The commands are an orientation: create the input file first, enter the same vault password when prompted, and substitute the actual key ID printed by key generation for `<key-id>`.
 
-**Release deployment:**
+**Release deployment (with the [full workspace prerequisites](docs/user/INSTALLATION.md#from-source)):**
 
 ```bash
-cargo build --workspace --release
+cargo build --locked --workspace --release
 ./deploy/package-release.sh
 ```
 

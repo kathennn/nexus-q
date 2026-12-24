@@ -5,21 +5,18 @@
 - Rust 1.88 or newer (the v4.2.0 workspace declares `rust-version = "1.88"`; the exact-commit MSRV CI passed).
 - Git.
 - Linux/Android Termux is the currently exercised development environment.
-- A supported target toolchain for other platforms.
+- A supported target toolchain. See [source-build prerequisites](INSTALLATION.md#from-source) for Ubuntu packages and the full workspace requirements.
 
 ## Build
 
-From the repository root:
+For the CLI and server, run this from the repository root:
 
 ```bash
-cargo build --workspace
+cargo build --locked -p nexusq-cli -p nexusq-server
 ```
 
-For optimized release binaries:
-
-```bash
-cargo build --workspace --release
-```
+Add `--release` for optimized binaries. To build optional components as well,
+follow [the full workspace instructions](INSTALLATION.md#from-source).
 
 The main binaries are `target/debug/nexusq` and `target/debug/nexusq-server`.
 
