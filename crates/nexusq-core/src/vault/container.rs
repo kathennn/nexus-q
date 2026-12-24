@@ -1082,6 +1082,18 @@ impl Session {
             if is_hardware {
                 continue;
             }
+            // A destroyed key's material was zeroized and replaced
+            // with an empty blob by `destroy_key`; there is nothing
+            // left to rewrap. Without this skip, unwrapping the
+            // empty blob fails as truncated and blocks cipher
+            // migration and backup export/import for any vault that
+            // has ever destroyed a key. A destroyed record with
+            // non-empty material is not a state `destroy_key`
+            // produces, so it still goes through unwrap and fails
+            // closed if the blob does not authenticate.
+            if record.status() == KeyStatus::Destroyed && record.material.is_empty() {
+                continue;
+            }
             let is_symmetric = matches!(&record.material, WrappedKeyMaterial::Symmetric(_));
             let material = wrapping::unwrap_with_cipher(
                 from_cipher,
@@ -3241,7 +3253,9 @@ impl Session {
     /// password, KDF parameters, key algorithms, or any stored metadata.
     ///
     /// Every non-hardware wrapped key is unwrapped with the source cipher
-    /// and re-wrapped with the target cipher (fresh nonces), the complete
+    /// and re-wrapped with the target cipher (fresh nonces); destroyed
+    /// keys, whose material is already gone, are carried over as-is.
+    /// The complete
     /// body is re-encrypted, and the v2 header explicitly records the target.
     /// The new file is published through the existing atomic replace; on any
     /// failure before publication the original file and session are intact.
@@ -6347,6 +6361,52 @@ mod tests {
         );
         assert_eq!(fs::read(&path).unwrap(), original);
         assert_eq!(session.cipher().unwrap(), VaultCipher::Aes256Gcm);
+    }
+
+    #[test]
+    fn migrate_cipher_after_destroying_a_key() {
+        let dir = TempDir::new().unwrap();
+        let path = temp_path(&dir, "test.nqv");
+        Vault::create(&path, b"pw", None).unwrap();
+        let vault = Vault::open(&path).unwrap();
+        let mut session = vault.unlock(b"pw").unwrap();
+        let destroyed_id = make_active(&mut session);
+        let surviving_id = make_active(&mut session);
+        session
+            .destroy_key(&destroyed_id, DestructionConfirmation::Explicit)
+            .unwrap();
+        session.lock().unwrap();
+
+        // The destroyed record (empty material) must not block
+        // migration, and the surviving key must still be rewrapped.
+        let vault = Vault::open(&path).unwrap();
+        let mut session = vault.unlock(b"pw").unwrap();
+        let report = session
+            .migrate_cipher(VaultCipher::ChaCha20Poly1305)
+            .unwrap();
+        assert!(report.changed);
+        let destroyed = session.key_record(&destroyed_id).unwrap().unwrap();
+        assert_eq!(destroyed.status(), KeyStatus::Destroyed);
+        assert_eq!(destroyed.material_len, 0);
+        let surviving = session.key_record(&surviving_id).unwrap().unwrap();
+        assert_eq!(surviving.status(), KeyStatus::Active);
+        assert!(surviving.material_len > 0);
+        session.lock().unwrap();
+
+        // Migrating back works too, and the vault still unlocks.
+        let vault = Vault::open(&path).unwrap();
+        assert_eq!(vault.cipher(), VaultCipher::ChaCha20Poly1305);
+        let mut session = vault.unlock(b"pw").unwrap();
+        assert!(
+            session
+                .migrate_cipher(VaultCipher::Aes256Gcm)
+                .unwrap()
+                .changed
+        );
+        session.lock().unwrap();
+        let vault = Vault::open(&path).unwrap();
+        assert_eq!(vault.cipher(), VaultCipher::Aes256Gcm);
+        assert!(vault.unlock(b"pw").is_ok());
     }
 
     #[test]
