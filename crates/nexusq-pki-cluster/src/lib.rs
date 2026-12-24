@@ -794,10 +794,7 @@ fn valid_principal_id(principal_id: &str) -> bool {
 /// Whether a declared `principal_id` may act under a tenant token that is
 /// optionally bound to one principal. Unbound tokens keep the previous
 /// behavior and accept any declared principal.
-fn principal_binding_allows(
-    bound_principal_id: Option<&str>,
-    declared_principal_id: &str,
-) -> bool {
+fn principal_binding_allows(bound_principal_id: Option<&str>, declared_principal_id: &str) -> bool {
     bound_principal_id.is_none_or(|bound| bound == declared_principal_id)
 }
 
@@ -852,10 +849,7 @@ async fn enroll_handler(
     if !valid_principal_id(&request.principal_id) {
         return error(StatusCode::BAD_REQUEST, "invalid principal");
     }
-    if !principal_binding_allows(
-        runtime.bound_principal_id.as_deref(),
-        &request.principal_id,
-    ) {
+    if !principal_binding_allows(runtime.bound_principal_id.as_deref(), &request.principal_id) {
         if registry
             .audit_event(
                 runtime.bound_principal_id.as_deref().unwrap_or("anonymous"),
