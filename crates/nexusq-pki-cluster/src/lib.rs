@@ -3,8 +3,10 @@
 //! Mount one independently configured `EnrollmentAuthority` and `OcspService` per tenant. Each
 //! service should use a tenant-specific `HaCoordinator`/journal and a consensus-issued lease. CA
 //! enrollment requires a per-tenant bearer token; OCSP and CRL remain public PKI endpoints but are
-//! rate-limited independently by tenant. This runtime never accepts CA private-key material over
-//! HTTP and never logs bearer tokens or CSR contents.
+//! rate-limited independently by tenant. A tenant token may optionally be bound to a single
+//! principal at mount time (see `PkiTenantRegistry::mount_tenant_with_principal_binding`), so a
+//! shared token cannot be used to enroll under a different declared principal. This runtime never
+//! accepts CA private-key material over HTTP and never logs bearer tokens or CSR contents.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -40,6 +42,7 @@ struct TenantRuntime {
     authority: Arc<EnrollmentAuthority>,
     ocsp: Arc<OcspService>,
     bearer_token_sha256: [u8; 32],
+    bound_principal_id: Option<Arc<str>>,
 }
 
 /// Tenant runtime registry and HTTP router. The catalog should be opened from durable storage.
@@ -63,6 +66,9 @@ pub enum ClusterError {
     /// Token must be at least 32 bytes.
     #[error("tenant bearer token must contain at least 32 bytes")]
     WeakToken,
+    /// Bound principal identifier is empty, too long, or contains control characters.
+    #[error("bound principal id is invalid")]
+    InvalidBoundPrincipal,
     /// Tenant runtime is already mounted.
     #[error("tenant runtime already mounted")]
     AlreadyMounted,
@@ -114,6 +120,11 @@ impl PkiTenantRegistry {
 
     /// Mount services for one tenant. Both services must use the same CA certificate, and the
     /// supplied descriptor fingerprint must match that certificate's DER SHA-256 digest.
+    ///
+    /// The tenant bearer token is not bound to a principal: enrollment requests may declare any
+    /// `principal_id`, and that declared value drives the enrollment policy, rate limiting, and
+    /// audit attribution. Prefer [`Self::mount_tenant_with_principal_binding`] when the token is
+    /// issued to a single principal.
     pub fn mount_tenant(
         &self,
         descriptor: TenantDescriptor,
@@ -121,8 +132,31 @@ impl PkiTenantRegistry {
         ocsp: Arc<OcspService>,
         bearer_token: &str,
     ) -> Result<(), ClusterError> {
+        self.mount_tenant_with_principal_binding(descriptor, authority, ocsp, bearer_token, None)
+    }
+
+    /// Mount services for one tenant, optionally binding the tenant bearer token to a single
+    /// principal.
+    ///
+    /// When `bound_principal_id` is set, an enrollment request whose declared `principal_id`
+    /// differs from the bound principal is rejected with `403`, so whoever holds the token
+    /// cannot act under another principal's identity (enrollment policy, rate limiting, and
+    /// audit attribution all key off the declared principal). This is a bounded mitigation for
+    /// tokens issued to one principal; tenants with many principals still need per-principal
+    /// credentials or signed claims, which this binding does not replace.
+    pub fn mount_tenant_with_principal_binding(
+        &self,
+        descriptor: TenantDescriptor,
+        authority: Arc<EnrollmentAuthority>,
+        ocsp: Arc<OcspService>,
+        bearer_token: &str,
+        bound_principal_id: Option<&str>,
+    ) -> Result<(), ClusterError> {
         if bearer_token.len() < 32 {
             return Err(ClusterError::WeakToken);
+        }
+        if bound_principal_id.is_some_and(|principal| !valid_principal_id(principal)) {
+            return Err(ClusterError::InvalidBoundPrincipal);
         }
         if authority.ha_tenant_id() != Some(&descriptor.id)
             || ocsp.ha_tenant_id() != Some(&descriptor.id)
@@ -164,6 +198,7 @@ impl PkiTenantRegistry {
                 authority,
                 ocsp,
                 bearer_token_sha256,
+                bound_principal_id: bound_principal_id.map(Arc::from),
             },
         );
         Ok(())
@@ -750,6 +785,22 @@ fn authenticate_admin(
     }
 }
 
+fn valid_principal_id(principal_id: &str) -> bool {
+    !principal_id.is_empty()
+        && principal_id.len() <= 256
+        && !principal_id.chars().any(char::is_control)
+}
+
+/// Whether a declared `principal_id` may act under a tenant token that is
+/// optionally bound to one principal. Unbound tokens keep the previous
+/// behavior and accept any declared principal.
+fn principal_binding_allows(
+    bound_principal_id: Option<&str>,
+    declared_principal_id: &str,
+) -> bool {
+    bound_principal_id.is_none_or(|bound| bound == declared_principal_id)
+}
+
 fn authorized(headers: &HeaderMap, expected: &[u8; 32]) -> bool {
     let Some(value) = headers
         .get(header::AUTHORIZATION)
@@ -798,11 +849,29 @@ async fn enroll_handler(
     if let Err(status) = registry.allow_request(&tenant, &descriptor) {
         return error(status, "tenant rate limit exceeded");
     }
-    if request.principal_id.is_empty()
-        || request.principal_id.len() > 256
-        || request.principal_id.chars().any(char::is_control)
-    {
+    if !valid_principal_id(&request.principal_id) {
         return error(StatusCode::BAD_REQUEST, "invalid principal");
+    }
+    if !principal_binding_allows(
+        runtime.bound_principal_id.as_deref(),
+        &request.principal_id,
+    ) {
+        if registry
+            .audit_event(
+                runtime.bound_principal_id.as_deref().unwrap_or("anonymous"),
+                AuditAction::AuthorizationDenied,
+                Some(&tenant),
+                AuditOutcome::Denied,
+                Some("enrollment-principal-binding"),
+            )
+            .is_err()
+        {
+            return error(StatusCode::SERVICE_UNAVAILABLE, "audit unavailable");
+        }
+        return error(
+            StatusCode::FORBIDDEN,
+            "principal is not bound to this credential",
+        );
     }
     let csr = match STANDARD.decode(request.csr_der_base64.as_bytes()) {
         Ok(csr) if !csr.is_empty() && csr.len() <= 256 * 1024 => csr,
@@ -1433,5 +1502,79 @@ mod tests {
             .unwrap();
         assert_eq!(issued.status(), StatusCode::OK);
         audit.verify().unwrap();
+    }
+
+    #[test]
+    fn principal_binding_decision() {
+        assert!(principal_binding_allows(None, "device-1"));
+        assert!(principal_binding_allows(Some("device-1"), "device-1"));
+        assert!(!principal_binding_allows(Some("device-1"), "device-2"));
+        assert!(valid_principal_id("device-1"));
+        assert!(!valid_principal_id(""));
+        assert!(!valid_principal_id("device\n1"));
+        assert!(!valid_principal_id(&"a".repeat(257)));
+    }
+
+    #[tokio::test]
+    async fn bound_tenant_token_rejects_other_principal() {
+        let dir = tempfile::tempdir().unwrap();
+        let (authority, ocsp, descriptor, token) = services(dir.path());
+        let catalog = Arc::new(TenantCatalog::open(dir.path().join("tenants.json")).unwrap());
+        let registry =
+            Arc::new(PkiTenantRegistry::new(catalog, RecoveryObjectives::default()).unwrap());
+        assert!(matches!(
+            registry.mount_tenant_with_principal_binding(
+                descriptor.clone(),
+                authority.clone(),
+                ocsp.clone(),
+                &token,
+                Some(""),
+            ),
+            Err(ClusterError::InvalidBoundPrincipal)
+        ));
+        registry
+            .mount_tenant_with_principal_binding(
+                descriptor.clone(),
+                authority,
+                ocsp,
+                &token,
+                Some("device-1"),
+            )
+            .unwrap();
+        let app = registry.clone().router();
+        let mismatch = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/tenants/alpha/enroll")
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"principal_id":"device-2","csr_der_base64":"AA=="}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mismatch.status(), StatusCode::FORBIDDEN);
+        let matching = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/tenants/alpha/enroll")
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"principal_id":"device-1","csr_der_base64":"AA=="}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        // The bound principal passes the binding check; the placeholder CSR
+        // is rejected later in the handler instead.
+        assert_ne!(matching.status(), StatusCode::FORBIDDEN);
+        assert_ne!(matching.status(), StatusCode::UNAUTHORIZED);
     }
 }
