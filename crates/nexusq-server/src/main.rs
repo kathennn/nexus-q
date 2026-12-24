@@ -45,6 +45,7 @@ struct AppState {
     max_request_body_bytes: usize,
     metrics: Metrics,
     trusted_proxy_ips: Arc<std::collections::HashSet<IpAddr>>,
+    enforce_trusted_peer_allowlist: bool,
     tls_info: tls::TlsInfo,
 }
 
@@ -496,6 +497,8 @@ async fn main() -> StdResult<(), Box<dyn std::error::Error>> {
         max_request_body_bytes: config.max_request_body_bytes,
         metrics: Metrics::default(),
         trusted_proxy_ips: Arc::new(config.trusted_proxy_ips.clone()),
+        enforce_trusted_peer_allowlist: config.trusted_tls_termination
+            && !config.addr.ip().is_loopback(),
         tls_info: tls_info.clone(),
     };
 
@@ -581,6 +584,10 @@ fn build_app(state: AppState) -> Router {
             state.clone(),
             rate_limit_middleware,
         )))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            trusted_peer_middleware,
+        ))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             observability_middleware,
@@ -684,6 +691,43 @@ async fn rate_limit_middleware(
     let client = client_identity(&request, &state.trusted_proxy_ips);
     if !state.limiter.allow(&client) {
         return (StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded").into_response();
+    }
+    next.run(request).await
+}
+
+/// In trusted TLS-termination mode on a non-loopback bind, only the
+/// configured proxy peers may reach the plaintext listener. The allowlist
+/// previously only decided whose `X-Forwarded-For` header was trusted; it
+/// did not stop other peers from connecting directly, bypassing the proxy
+/// that is supposed to terminate TLS.
+fn trusted_peer_allowed(
+    enforce_allowlist: bool,
+    peer: Option<IpAddr>,
+    trusted_proxy_ips: &std::collections::HashSet<IpAddr>,
+) -> bool {
+    if !enforce_allowlist {
+        return true;
+    }
+    // Fail closed: in enforced mode a request without a verified peer
+    // address must not be treated as coming from the trusted proxy.
+    peer.is_some_and(|ip| trusted_proxy_ips.contains(&ip))
+}
+
+async fn trusted_peer_middleware(
+    State(state): State<AppState>,
+    request: Request<axum::body::Body>,
+    next: Next,
+) -> Response {
+    let peer = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|info| info.0.ip());
+    if !trusted_peer_allowed(
+        state.enforce_trusted_peer_allowlist,
+        peer,
+        &state.trusted_proxy_ips,
+    ) {
+        return (StatusCode::FORBIDDEN, "untrusted peer").into_response();
     }
     next.run(request).await
 }
@@ -1333,6 +1377,71 @@ mod tests {
         assert_eq!(client_identity(&request, &trusted), "198.51.100.10");
     }
 
+    #[test]
+    fn trusted_peer_allowlist_decision_fails_closed() {
+        let mut trusted = std::collections::HashSet::new();
+        trusted.insert("192.0.2.10".parse::<IpAddr>().unwrap());
+        let listed: IpAddr = "192.0.2.10".parse().unwrap();
+        let unlisted: IpAddr = "198.51.100.10".parse().unwrap();
+        assert!(trusted_peer_allowed(false, Some(unlisted), &trusted));
+        assert!(trusted_peer_allowed(false, None, &trusted));
+        assert!(trusted_peer_allowed(true, Some(listed), &trusted));
+        assert!(!trusted_peer_allowed(true, Some(unlisted), &trusted));
+        assert!(!trusted_peer_allowed(true, None, &trusted));
+    }
+
+    #[tokio::test]
+    async fn trusted_peer_middleware_rejects_unlisted_peer() {
+        let dir = std::env::temp_dir().join(format!(
+            "nexusq-server-trusted-peer-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let vault_path = dir.join("vault.nqx");
+        Vault::create(&vault_path, b"test-password", Some("server-test".into())).unwrap();
+
+        let mut state = test_state(vault_path);
+        state.enforce_trusted_peer_allowlist = true;
+        let mut trusted = std::collections::HashSet::new();
+        trusted.insert("192.0.2.10".parse::<IpAddr>().unwrap());
+        state.trusted_proxy_ips = Arc::new(trusted);
+        let app = build_app(state);
+
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let mut unlisted = Request::builder()
+            .uri("/health")
+            .body(Body::empty())
+            .unwrap();
+        unlisted
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([198, 51, 100, 10], 8443))));
+        let response = app.clone().oneshot(unlisted).await.unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+        let missing_peer = Request::builder()
+            .uri("/health")
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(missing_peer).await.unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+        let mut listed = Request::builder()
+            .uri("/health")
+            .body(Body::empty())
+            .unwrap();
+        listed
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([192, 0, 2, 10], 8443))));
+        let response = app.oneshot(listed).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn test_state(path: std::path::PathBuf) -> AppState {
         AppState {
             vault: Arc::new(Mutex::new(ServerVault {
@@ -1347,6 +1456,7 @@ mod tests {
             max_request_body_bytes: MAX_REQUEST_BODY_BYTES,
             metrics: Metrics::default(),
             trusted_proxy_ips: Arc::new(std::collections::HashSet::new()),
+            enforce_trusted_peer_allowlist: false,
             tls_info: tls::TlsInfo::disabled(),
         }
     }

@@ -1,5 +1,19 @@
-use std::{env, error::Error, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::HashSet,
+    env,
+    error::Error,
+    net::{IpAddr, SocketAddr},
+    path::PathBuf,
+    sync::Arc,
+    time::Duration,
+};
 
+use axum::{
+    extract::{ConnectInfo, State},
+    http::{Request, StatusCode},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+};
 use nexusq_hsm::{Pkcs11AesKeyRef, Pkcs11Provider};
 use nexusq_xks_proxy::{Pkcs11XksProvider, SigV4Credential, XksProxyConfig, router};
 use serde::Deserialize;
@@ -50,12 +64,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let raw = Zeroizing::new(std::fs::read_to_string(config_path)?);
     let mut file: FileConfig = serde_json::from_str(&raw)?;
 
+    let trusted_tls_termination = env::var("NEXUSQ_XKS_TRUSTED_TLS_TERMINATION")
+        .ok()
+        .as_deref()
+        == Some("1");
+    let trusted_proxy_ips = parse_trusted_proxy_ips()?;
     let addr = bind_address(
         env::var("NEXUSQ_XKS_BIND").ok(),
-        env::var("NEXUSQ_XKS_TRUSTED_TLS_TERMINATION")
-            .ok()
-            .as_deref()
-            == Some("1"),
+        trusted_tls_termination,
+        &trusted_proxy_ips,
     )?;
 
     let pin = std::mem::take(&mut *file.pkcs11_pin);
@@ -103,15 +120,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
+    let app = app.layer(middleware::from_fn_with_state(
+        TrustedPeerGuard {
+            enforce_allowlist: trusted_tls_termination && !addr.ip().is_loopback(),
+            trusted_proxy_ips: Arc::new(trusted_proxy_ips),
+        },
+        trusted_peer_middleware,
+    ));
+
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!(%addr, "NEXUS-Q XKS proxy listening behind the configured TLS boundary");
-    axum::serve(listener, app).await?;
+    axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await?;
     Ok(())
 }
 
 fn bind_address(
     value: Option<String>,
     trusted_tls_termination: bool,
+    trusted_proxy_ips: &HashSet<IpAddr>,
 ) -> Result<SocketAddr, Box<dyn Error>> {
     let addr: SocketAddr = value.unwrap_or_else(|| "127.0.0.1:9443".into()).parse()?;
     if !addr.ip().is_loopback() && !trusted_tls_termination {
@@ -120,26 +146,111 @@ fn bind_address(
             "non-loopback bind requires a trusted TLS terminator and NEXUSQ_XKS_TRUSTED_TLS_TERMINATION=1",
         ).into());
     }
+    if trusted_tls_termination && !addr.ip().is_loopback() && trusted_proxy_ips.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "non-loopback trusted proxy mode requires NEXUSQ_XKS_TRUSTED_PROXY_IPS",
+        ).into());
+    }
     Ok(addr)
+}
+
+fn parse_trusted_proxy_ips() -> Result<HashSet<IpAddr>, Box<dyn Error>> {
+    match env::var("NEXUSQ_XKS_TRUSTED_PROXY_IPS") {
+        Ok(value) => parse_trusted_proxy_ips_value(&value),
+        Err(env::VarError::NotPresent) => Ok(HashSet::new()),
+        Err(env::VarError::NotUnicode(_)) => Err(
+            std::io::Error::other("NEXUSQ_XKS_TRUSTED_PROXY_IPS must be valid UTF-8").into(),
+        ),
+    }
+}
+
+fn parse_trusted_proxy_ips_value(value: &str) -> Result<HashSet<IpAddr>, Box<dyn Error>> {
+    let mut ips = HashSet::new();
+    for raw in value.split(',').map(str::trim).filter(|v| !v.is_empty()) {
+        let ip = raw
+            .parse::<IpAddr>()
+            .map_err(|_| std::io::Error::other(format!("invalid trusted proxy IP: {raw}")))?;
+        ips.insert(ip);
+    }
+    Ok(ips)
+}
+
+/// Peer allowlist for trusted TLS-termination mode, mirroring
+/// `nexusq-server`: on a non-loopback bind only the configured proxy peers
+/// may reach the plaintext listener, so other peers cannot bypass the
+/// proxy that is supposed to terminate TLS.
+#[derive(Clone)]
+struct TrustedPeerGuard {
+    enforce_allowlist: bool,
+    trusted_proxy_ips: Arc<HashSet<IpAddr>>,
+}
+
+fn trusted_peer_allowed(
+    enforce_allowlist: bool,
+    peer: Option<IpAddr>,
+    trusted_proxy_ips: &HashSet<IpAddr>,
+) -> bool {
+    if !enforce_allowlist {
+        return true;
+    }
+    // Fail closed: in enforced mode a request without a verified peer
+    // address must not be treated as coming from the trusted proxy.
+    peer.is_some_and(|ip| trusted_proxy_ips.contains(&ip))
+}
+
+async fn trusted_peer_middleware(
+    State(guard): State<TrustedPeerGuard>,
+    request: Request<axum::body::Body>,
+    next: Next,
+) -> Response {
+    let peer = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|info| info.0.ip());
+    if !trusted_peer_allowed(guard.enforce_allowlist, peer, &guard.trusted_proxy_ips) {
+        return (StatusCode::FORBIDDEN, "untrusted peer").into_response();
+    }
+    next.run(request).await
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{FileConfig, bind_address};
+    use super::{FileConfig, bind_address, parse_trusted_proxy_ips_value, trusted_peer_allowed};
+    use std::collections::HashSet;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
     #[test]
     fn defaults_to_loopback_and_requires_trusted_tls_for_public_bind() {
+        let empty = HashSet::new();
         assert_eq!(
-            bind_address(None, false).unwrap(),
+            bind_address(None, false, &empty).unwrap(),
             "127.0.0.1:9443".parse::<SocketAddr>().unwrap()
         );
-        assert!(bind_address(Some("0.0.0.0:9443".into()), false).is_err());
+        assert!(bind_address(Some("0.0.0.0:9443".into()), false, &empty).is_err());
+        // Trusted termination alone is not enough: the proxy peer
+        // allowlist is required for a non-loopback bind.
+        assert!(bind_address(Some("0.0.0.0:9443".into()), true, &empty).is_err());
+        let trusted = parse_trusted_proxy_ips_value("192.0.2.10, 2001:db8::10").unwrap();
         assert_eq!(
-            bind_address(Some("0.0.0.0:9443".into()), true).unwrap(),
+            bind_address(Some("0.0.0.0:9443".into()), true, &trusted).unwrap(),
             SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 9443)
         );
-        assert!(bind_address(Some("not-an-address".into()), true).is_err());
+        assert!(bind_address(Some("not-an-address".into()), true, &trusted).is_err());
+    }
+
+    #[test]
+    fn trusted_proxy_ip_parser_and_peer_decision_fail_closed() {
+        assert!(parse_trusted_proxy_ips_value("").unwrap().is_empty());
+        assert!(parse_trusted_proxy_ips_value("not-an-ip").is_err());
+        let trusted = parse_trusted_proxy_ips_value("192.0.2.10").unwrap();
+        let listed: IpAddr = "192.0.2.10".parse().unwrap();
+        let unlisted: IpAddr = "198.51.100.10".parse().unwrap();
+        assert!(trusted_peer_allowed(false, Some(unlisted), &trusted));
+        assert!(trusted_peer_allowed(false, None, &trusted));
+        assert!(trusted_peer_allowed(true, Some(listed), &trusted));
+        assert!(!trusted_peer_allowed(true, Some(unlisted), &trusted));
+        assert!(!trusted_peer_allowed(true, None, &trusted));
     }
 
     #[test]
