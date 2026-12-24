@@ -24,7 +24,32 @@ if (!selected) {
 }
 
 const [asset, localName] = selected;
-const base = (process.env.NEXUSQ_TEST_RUNTIME_BASE_URL || `https://github.com/lecodev-26/nexus-q/releases/download/v${pkg.version}`).replace(/\/$/, "");
+// The override base must use HTTPS, so the checksum file is authenticated by
+// TLS rather than trusted from a plaintext origin; plain HTTP is accepted
+// only for loopback test fixtures, mirroring the Swift binding.
+const configuredBase =
+  process.env.NEXUSQ_TEST_RUNTIME_BASE_URL ||
+  `https://github.com/lecodev-26/nexus-q/releases/download/v${pkg.version}`;
+let parsedBase;
+try {
+  parsedBase = new URL(configuredBase);
+} catch {
+  parsedBase = null;
+}
+const loopbackHosts = new Set(["localhost", "127.0.0.1", "[::1]"]);
+if (
+  !parsedBase ||
+  !(
+    parsedBase.protocol === "https:" ||
+    (parsedBase.protocol === "http:" &&
+      loopbackHosts.has(parsedBase.hostname.toLowerCase()))
+  )
+) {
+  throw new Error(
+    "NEXUSQ_TEST_RUNTIME_BASE_URL must use HTTPS (HTTP is allowed only for loopback test fixtures).",
+  );
+}
+const base = configuredBase.replace(/\/$/, "");
 const destination = path.join(__dirname, "..", "vendor", localName);
 const temp = `${destination}.download`;
 

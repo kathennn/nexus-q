@@ -86,8 +86,27 @@ String _resolveLibrary() {
     digestFile.deleteSync();
   }
 
+  // The override base must use HTTPS, so the checksum file is authenticated
+  // by TLS rather than trusted from a plaintext origin; plain HTTP is
+  // accepted only for loopback test fixtures, mirroring the Swift binding.
+  final testBase = Platform.environment['NEXUSQ_TEST_RUNTIME_BASE_URL'];
+  final configuredBase = (testBase != null && testBase.isNotEmpty)
+      ? testBase
+      : 'https://github.com/lecodev-26/nexus-q/releases/download/v$_runtimeVersion/';
+  final parsedBase = Uri.tryParse(configuredBase);
+  final scheme = parsedBase?.scheme.toLowerCase();
+  final host = parsedBase?.host.toLowerCase();
+  final loopback =
+      host == 'localhost' || host == '127.0.0.1' || host == '::1';
+  if (parsedBase == null ||
+      host == null ||
+      host.isEmpty ||
+      !(scheme == 'https' || (scheme == 'http' && loopback))) {
+    throw StateError(
+        'NEXUSQ_TEST_RUNTIME_BASE_URL must use HTTPS (HTTP is allowed only for loopback test fixtures).');
+  }
   final base =
-      '${Platform.environment['NEXUSQ_TEST_RUNTIME_BASE_URL'] ?? 'https://github.com/lecodev-26/nexus-q/releases/download/v$_runtimeVersion/'}${(Platform.environment['NEXUSQ_TEST_RUNTIME_BASE_URL'] ?? '').isNotEmpty && !(Platform.environment['NEXUSQ_TEST_RUNTIME_BASE_URL']!).endsWith('/') ? '/' : ''}';
+      configuredBase.endsWith('/') ? configuredBase : '$configuredBase/';
   final sumsTemp =
       File('${cache.path}${Platform.pathSeparator}checksums.download');
   final binaryTemp = File('${library.path}.download');

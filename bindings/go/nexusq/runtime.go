@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -17,11 +18,34 @@ import (
 // Verified against the public v4.1.2 release manifest and SHA-256 checksum files on 2026-10-28.
 const runtimeVersion = "4.1.2"
 
-func runtimeBaseURL() string {
-	if testBase := os.Getenv("NEXUSQ_TEST_RUNTIME_BASE_URL"); testBase != "" {
-		return strings.TrimRight(testBase, "/") + "/"
+// runtimeBaseURL returns the base URL the native runtime and its SHA-256
+// checksums are downloaded from. An override must use HTTPS, so the checksum
+// file is authenticated by TLS rather than trusted from a plaintext origin;
+// plain HTTP is accepted only for loopback test fixtures, mirroring the Swift
+// binding.
+func runtimeBaseURL() (string, error) {
+	configured := os.Getenv("NEXUSQ_TEST_RUNTIME_BASE_URL")
+	if configured == "" {
+		return "https://github.com/lecodev-26/nexus-q/releases/download/v" + runtimeVersion + "/", nil
 	}
-	return "https://github.com/lecodev-26/nexus-q/releases/download/v" + runtimeVersion + "/"
+	parsed, err := url.Parse(configured)
+	if err != nil || parsed.Host == "" || !allowedRuntimeScheme(parsed) {
+		return "", errors.New("NEXUSQ_TEST_RUNTIME_BASE_URL must use HTTPS (HTTP is allowed only for loopback test fixtures)")
+	}
+	return strings.TrimRight(configured, "/") + "/", nil
+}
+
+func allowedRuntimeScheme(parsed *url.URL) bool {
+	switch strings.ToLower(parsed.Scheme) {
+	case "https":
+		return true
+	case "http":
+		switch strings.ToLower(parsed.Hostname()) {
+		case "localhost", "127.0.0.1", "::1":
+			return true
+		}
+	}
+	return false
 }
 
 type runtimeAsset struct{ asset, local string }
@@ -53,8 +77,12 @@ func resolveRuntime() string {
 		_ = os.Remove(library)
 		_ = os.Remove(digestFile)
 	}
+	baseURL, err := runtimeBaseURL()
+	if err != nil {
+		panic(err)
+	}
 	client := &http.Client{Timeout: 90 * time.Second}
-	sums, err := fetch(client, runtimeBaseURL()+"NATIVE-RUNTIME-SHA256SUMS")
+	sums, err := fetch(client, baseURL+"NATIVE-RUNTIME-SHA256SUMS")
 	if err != nil {
 		panic(fmt.Errorf("download runtime checksums: %w", err))
 	}
@@ -69,7 +97,7 @@ func resolveRuntime() string {
 	if expected == "" {
 		panic(fmt.Errorf("NEXUS-Q %s release has no checksum for %s", runtimeVersion, asset.asset))
 	}
-	binary, err := fetch(client, runtimeBaseURL()+asset.asset)
+	binary, err := fetch(client, baseURL+asset.asset)
 	if err != nil {
 		panic(fmt.Errorf("download runtime %s: %w", asset.asset, err))
 	}
