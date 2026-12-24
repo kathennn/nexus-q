@@ -159,6 +159,7 @@ impl CeremonyCoordinator {
             return Err(CeremonyError::InvalidPolicy);
         }
         let mut parsed = HashMap::new();
+        let mut seen_keys = HashSet::new();
         for participant in participants {
             if participant.id.is_empty()
                 || participant.id.len() > 128
@@ -168,6 +169,13 @@ impl CeremonyCoordinator {
             }
             let key = VerifyingKey::from_bytes(&participant.public_key)
                 .map_err(|_| CeremonyError::InvalidPolicy)?;
+            // One approval key must not count as several custodians
+            // under different ids: that would let a single key holder
+            // satisfy an M-of-N threshold alone. Compare the canonical
+            // re-encoding of the parsed key, not the raw input bytes.
+            if !seen_keys.insert(key.to_bytes()) {
+                return Err(CeremonyError::InvalidPolicy);
+            }
             if parsed.insert(participant.id, key).is_some() {
                 return Err(CeremonyError::InvalidPolicy);
             }
@@ -629,5 +637,27 @@ mod tests {
             coordinator.status(&request.id).unwrap(),
             (CeremonyStatus::Pending, 0)
         );
+    }
+
+    #[test]
+    fn duplicate_public_key_under_different_ids_is_rejected() {
+        // Regression test: the same approval key registered under two
+        // custodian ids must not count as two distinct custodians.
+        let key = SigningKey::from_bytes(&[9u8; 32]);
+        let participants = ["custodian-a", "custodian-b"]
+            .iter()
+            .map(|id| CeremonyParticipant {
+                id: (*id).to_owned(),
+                public_key: key.verifying_key().to_bytes(),
+            })
+            .collect();
+        let hsm = Arc::new(FakeHsm {
+            generated: AtomicUsize::new(0),
+            destroyed: AtomicUsize::new(0),
+        });
+        assert!(matches!(
+            CeremonyCoordinator::new(hsm, participants, 2, Duration::from_secs(300)),
+            Err(CeremonyError::InvalidPolicy)
+        ));
     }
 }
