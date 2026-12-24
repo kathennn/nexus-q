@@ -168,12 +168,18 @@ fn validate_algorithm_segment(alg: &str) -> Result<(), KeyIdError> {
     if alg.is_empty() {
         return Err(KeyIdError::InvalidAlgorithm);
     }
-    // Lowercase ASCII letters and digits only. Hyphens and uppercase
-    // are deliberately disallowed: this segment appears in log lines
-    // and identifiers should be boring.
-    if !alg
-        .bytes()
-        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    // Lowercase ASCII letters, digits and interior hyphens only.
+    // Hyphens are required by canonical algorithm identifiers such as
+    // `slhdsa-shake128f` (see `Algorithm::as_str`); uppercase is
+    // deliberately disallowed: this segment appears in log lines and
+    // identifiers should be boring. A hyphen may not lead, trail or
+    // repeat, so the segment stays a single unambiguous token.
+    if alg.starts_with('-')
+        || alg.ends_with('-')
+        || alg.contains("--")
+        || !alg
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
     {
         return Err(KeyIdError::InvalidAlgorithm);
     }
@@ -284,6 +290,37 @@ mod tests {
             s.parse::<KeyId>(),
             Err(KeyIdError::InvalidAlgorithm)
         ));
+    }
+
+    #[test]
+    fn generate_and_parse_accept_every_canonical_algorithm() {
+        // Regression test: `Algorithm::SlhDsaShake128f.as_str()` is
+        // `slhdsa-shake128f`, which contains a hyphen. Key ids for it
+        // must be generatable and parseable like every other algorithm.
+        let src = OsRandomSource::new();
+        for &alg in crate::vault::Algorithm::all() {
+            let id = KeyId::generate(&src, alg.as_str()).unwrap();
+            assert_eq!(id.algorithm(), alg.as_str());
+            let parsed: KeyId = id.as_str().parse().unwrap();
+            assert_eq!(id, parsed);
+        }
+        let s = "nqk_slhdsa-shake128f_7f3a9c2e4d1b8a6f5e0c3d9b2a1f4e7c";
+        let id: KeyId = s.parse().unwrap();
+        assert_eq!(id.algorithm(), "slhdsa-shake128f");
+    }
+
+    #[test]
+    fn parse_rejects_misplaced_hyphens_in_algorithm() {
+        for s in [
+            "nqk_-mlkem768_7f3a9c2e4d1b8a6f5e0c3d9b2a1f4e7c",
+            "nqk_mlkem768-_7f3a9c2e4d1b8a6f5e0c3d9b2a1f4e7c",
+            "nqk_ml--kem768_7f3a9c2e4d1b8a6f5e0c3d9b2a1f4e7c",
+        ] {
+            assert!(matches!(
+                s.parse::<KeyId>(),
+                Err(KeyIdError::InvalidAlgorithm)
+            ));
+        }
     }
 
     #[test]
