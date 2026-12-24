@@ -211,7 +211,10 @@ mod tests {
 
     #[test]
     fn validate_new_password_rejects_empty_and_short() {
-        assert!(matches!(validate_new_password(b""), Err(CliError::Usage(_))));
+        assert!(matches!(
+            validate_new_password(b""),
+            Err(CliError::Usage(_))
+        ));
         assert!(matches!(
             validate_new_password(b"1234567"),
             Err(CliError::Usage(_))
