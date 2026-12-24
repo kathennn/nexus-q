@@ -1,15 +1,6 @@
 // Smoke test for the C SDK.
-//
-// Build:
-//   cc -I crates/nexusq-c/include smoke.c \
-//      -L target/debug -lnexusq -o smoke
-//
-// Run:
-//   LD_LIBRARY_PATH=target/debug ./smoke
-//
-// The smoke test creates a vault, checks its format version and
-// removes it again. It needs a writable directory; the HOME
-// environment variable is used.
+// See docs/C_SDK.md for build and run instructions.
+// Run with a fresh temporary HOME: this example removes a fixed vault filename.
 
 #include <stdio.h>
 #include <stdlib.h>

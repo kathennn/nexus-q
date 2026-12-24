@@ -49,19 +49,55 @@ The current C ABI exposes:
 Error-returning functions use a negative return code on failure and the
 thread-local error accessor for diagnostics.
 
-## C example
+## C SDK smoke test (Linux)
 
-The repository smoke test is `examples/c/smoke.c`:
+Run this from the root of a clean checkout on x86-64 Ubuntu Linux.
+You'll need Rust and Cargo (1.88 or newer), a C compiler and linker
+(`build-essential` on Ubuntu), and `mktemp`. These commands use Linux's
+`.so` library format and `LD_LIBRARY_PATH`; they are not macOS or Windows instructions.
 
 ```bash
-cargo build -p nexusq-c
-cc \
-  -I crates/nexusq-c/include \
-  examples/c/smoke.c \
-  -L target/debug -lnexusq \
-  -o /tmp/nexusq-c-smoke
-LD_LIBRARY_PATH=target/debug /tmp/nexusq-c-smoke
+(
+  set -eu
+  cargo build -p nexusq-c --locked --target-dir target
+  smoke_dir=$(mktemp -d)
+  trap 'rm -rf -- "$smoke_dir"' EXIT
+
+  cc -std=c11 -Wall -Wextra -I crates/nexusq-c/include \
+    examples/c/smoke.c -L target/debug -lnexusq \
+    -o "$smoke_dir/nexusq-c-smoke"
+
+  HOME="$smoke_dir" LD_LIBRARY_PATH="$PWD/target/debug" \
+    "$smoke_dir/nexusq-c-smoke"
+  test ! -e "$smoke_dir/nexusq_c_smoke.nqv"
+)
 ```
+
+Cargo builds `target/debug/libnexusq.so`. The compiler uses the matching
+`crates/nexusq-c/include/nexusq.h` checked into the same tree; no installed SDK
+or header generation is needed. Use the default features as shown above.
+
+A successful run prints the library version, the compiled backend after
+`PQC backend:`, the temporary vault path, the numeric vault format version,
+and `cleaned up`. The backend and format version depend on the checkout.
+The format version describes the test file, not the SDK release. The final
+`test` checks that the example deleted that file.
+
+The example reads version and backend metadata, then calls
+`nexusq_vault_create()` and `nexusq_vault_format_version()`. If either vault
+call fails, `nexusq_last_error_message()` supplies the diagnostic. This is a
+basic check that the C program can load and call the SDK, not a security test.
+The example uses a hard-coded test password and removes a fixed filename under
+`HOME` before creating the vault. Keep the temporary `HOME` shown above;
+never point it at a real vault or use a real password.
+
+| Symptom | What to check |
+| --- | --- |
+| `nexusq.h: No such file or directory` | Run `cc` from the checkout root with the `-I` path shown above. |
+| `cannot find -lnexusq` | Run the Cargo build first and check for `target/debug/libnexusq.so`. |
+| `libnexusq.so: cannot open shared object file` | Set `LD_LIBRARY_PATH` for the smoke command to the checkout's `target/debug` directory. |
+| `invalid PQC backend metadata` | Rebuild with default features and make sure the executable loads the library from this checkout. |
+| `HOME is not set` or `vault create failed` | Run with a fresh, writable temporary `HOME` as shown. |
 
 ## ABI rules
 
