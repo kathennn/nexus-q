@@ -18,6 +18,31 @@ use std::path::Path;
 use crate::error::CliError;
 use zeroize::Zeroizing;
 
+/// Minimum length, in bytes, of a password being set for a new vault.
+///
+/// The core only rejects an empty password; the length floor lives in
+/// the CLI, which is where a human chooses the password. Eight bytes
+/// is a floor against trivial passwords, not a strength guarantee.
+pub const MIN_NEW_PASSWORD_LEN: usize = 8;
+
+/// Rejects a new password shorter than [`MIN_NEW_PASSWORD_LEN`].
+///
+/// Only applied when a password is being set ([`read_new`] and the
+/// confirming prompt), never when unlocking: an existing vault whose
+/// password predates this policy must remain openable.
+///
+/// # Errors
+///
+/// Returns [`CliError::Usage`] if `password` is too short.
+fn validate_new_password(password: &[u8]) -> Result<(), CliError> {
+    if password.len() < MIN_NEW_PASSWORD_LEN {
+        return Err(CliError::Usage(format!(
+            "password must be at least {MIN_NEW_PASSWORD_LEN} bytes long"
+        )));
+    }
+    Ok(())
+}
+
 /// Reads a password from a file.
 ///
 /// The file's contents are read as-is after stripping one trailing
@@ -51,8 +76,10 @@ pub fn from_file(path: &Path) -> Result<Zeroizing<Vec<u8>>, CliError> {
 ///
 /// # Errors
 ///
-/// Returns [`CliError::Usage`] if the inputs do not match, or
-/// [`CliError::Io`] if reading from the terminal fails.
+/// Returns [`CliError::Usage`] if the inputs do not match or, when
+/// `confirm` is `true`, if the new password is shorter than
+/// [`MIN_NEW_PASSWORD_LEN`]; [`CliError::Io`] if reading from the
+/// terminal fails.
 pub fn from_prompt(prompt: &str, confirm: bool) -> Result<Zeroizing<Vec<u8>>, CliError> {
     let first = Zeroizing::new(
         rpassword::prompt_password(prompt)
@@ -62,6 +89,10 @@ pub fn from_prompt(prompt: &str, confirm: bool) -> Result<Zeroizing<Vec<u8>>, Cl
     if !confirm {
         return Ok(Zeroizing::new(first.as_bytes().to_vec()));
     }
+
+    // Fail before asking for confirmation: confirming a password that
+    // will be rejected anyway helps nobody.
+    validate_new_password(first.as_bytes())?;
 
     let second = Zeroizing::new(
         rpassword::prompt_password("Confirm password: ")
@@ -91,17 +122,26 @@ pub fn read(password_file: Option<&Path>, prompt: &str) -> Result<Zeroizing<Vec<
 
 /// Reads a password for a resource that is being created.
 ///
-/// Like [`read`], but the interactive prompt asks twice.
+/// Like [`read`], but the interactive prompt asks twice. Either way
+/// the password must be at least [`MIN_NEW_PASSWORD_LEN`] bytes long;
+/// an empty `--password-file` is rejected here rather than silently
+/// creating a vault anyone can open.
 ///
 /// # Errors
 ///
-/// Propagates errors from [`from_file`] and [`from_prompt`].
+/// Propagates errors from [`from_file`] and [`from_prompt`], and
+/// returns [`CliError::Usage`] for a too-short password file.
 pub fn read_new(
     password_file: Option<&Path>,
     prompt: &str,
 ) -> Result<Zeroizing<Vec<u8>>, CliError> {
     match password_file {
-        Some(path) => from_file(path),
+        Some(path) => {
+            let password = from_file(path)?;
+            validate_new_password(&password)?;
+            Ok(password)
+        }
+        // `from_prompt` with confirmation validates the length itself.
         None => from_prompt(prompt, true),
     }
 }
@@ -167,6 +207,44 @@ mod tests {
         let missing = dir.path().join("nope.txt");
         let err = from_file(&missing).unwrap_err();
         assert!(matches!(err, CliError::Io(_)));
+    }
+
+    #[test]
+    fn validate_new_password_rejects_empty_and_short() {
+        assert!(matches!(validate_new_password(b""), Err(CliError::Usage(_))));
+        assert!(matches!(
+            validate_new_password(b"1234567"),
+            Err(CliError::Usage(_))
+        ));
+        assert!(validate_new_password(b"12345678").is_ok());
+        assert!(validate_new_password(b"correct horse").is_ok());
+    }
+
+    #[test]
+    fn read_new_rejects_empty_and_short_password_file() {
+        let dir = TempDir::new().unwrap();
+        for contents in ["", "\n", "short\n"] {
+            let path = dir.path().join("pw.txt");
+            fs::write(&path, contents).unwrap();
+            let err = read_new(Some(&path), "New vault password: ").unwrap_err();
+            assert!(
+                matches!(err, CliError::Usage(_)),
+                "contents {contents:?} must be rejected as usage, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn read_new_accepts_password_file_at_minimum_length() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("pw.txt");
+        fs::write(&path, "12345678\n").unwrap();
+        assert_eq!(
+            read_new(Some(&path), "New vault password: ")
+                .unwrap()
+                .as_slice(),
+            b"12345678"
+        );
     }
 
     #[test]
