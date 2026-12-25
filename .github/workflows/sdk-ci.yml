@@ -314,9 +314,10 @@ jobs:
           buf = bytearray(CANARY.encode())
           try:
               nexusq.Vault.create(path("bytearray.nqv"), buf)
-              raise AssertionError("expected failure for existing vault")
-          except Exception as exc:
+          except ValueError as exc:
               assert CANARY not in str(exc), str(exc)
+          else:
+              raise AssertionError("expected failure for existing vault")
           assert bytes(buf) == bytes(len(CANARY)), "bytearray not wiped on core failure"
 
           # bytearray stays wiped after invalid path/label validation.
@@ -324,23 +325,26 @@ jobs:
               buf = bytearray(CANARY.encode())
               try:
                   nexusq.Vault.create(bad_args[0], buf, bad_args[1])
-                  raise AssertionError("expected validation failure")
-              except Exception as exc:
+              except TypeError as exc:
                   assert CANARY not in str(exc), str(exc)
+              else:
+                  raise AssertionError("expected validation failure")
               assert bytes(buf) == bytes(len(CANARY)), "bytearray not wiped on validation failure"
 
           # Invalid password types and unencodable str: sanitized errors.
           for bad in [123, None, [CANARY], memoryview(CANARY.encode())]:
               try:
                   nexusq.Vault.create(path("bad.nqv"), bad)
-                  raise AssertionError(f"expected failure for {type(bad)}")
-              except Exception as exc:
+              except TypeError as exc:
                   assert CANARY not in str(exc), str(exc)
+              else:
+                  raise AssertionError(f"expected failure for {type(bad)}")
           try:
               nexusq.Vault.create(path("bad.nqv"), "\ud800" + CANARY)
-              raise AssertionError("expected failure for lone surrogate")
-          except Exception as exc:
+          except ValueError as exc:
               assert CANARY not in str(exc), str(exc)
+          else:
+              raise AssertionError("expected failure for lone surrogate")
 
           print("A4 extractor canaries ok")
           PY
