@@ -17,3 +17,18 @@
 #panel-file .button[hidden]{display:none}
 .file-clear{margin-top:14px;padding:4px 0}
 .file-clear:disabled{color:var(--muted);opacity:.55;cursor:not-allowed}
+
+.learn-videos{max-width:850px;margin:54px auto 0}
+.learn-videos .section-heading a{color:var(--gold);text-decoration:underline;text-underline-offset:3px}
+.learn-video-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
+.learn-video{display:flex;flex-direction:column;min-width:0}
+.learn-video .learn-code{margin:0}
+.learn-video h3{margin:10px 0 4px;font-size:20px}
+.learn-video>p:not(.learn-code){margin:0 0 14px;color:var(--muted);font-size:13px}
+.learn-video video{display:block;width:min(100%,300px);height:auto;aspect-ratio:9/16;object-fit:contain;margin:auto auto 14px;border:1px solid var(--line);border-radius:4px;background:var(--bg)}
+.learn-video>p.video-meta{font-size:11px}
+.learn-video details{margin-top:2px;border-top:1px solid var(--line);padding-top:10px}
+.learn-video summary{color:var(--gold);font-size:12px;cursor:pointer}
+.learn-video summary:focus-visible,.learn-video video:focus-visible{outline:2px solid var(--gold2);outline-offset:3px}
+.learn-video details p{margin:9px 0 0;color:var(--muted);font-size:13px}
+@media(max-width:650px){.learn-video-grid{grid-template-columns:1fr}}
