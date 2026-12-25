@@ -74,6 +74,14 @@ Callers **must**:
   Python objects; the binding therefore relies on the Rust core for zeroization
   of internal buffers.
 
-The binding itself does not retain copies of passwords beyond the duration of
-the call into `nexusq-core`. Future APIs that return key material will document
-explicit ownership and clearing requirements.
+Password entry points accept `str | bytes | bytearray` through a single
+extractor (see `docs/python/SECRET_CROSSING_CONTRACT.md` in the repository):
+the password is copied into a `Zeroizing` Rust buffer for the duration of the
+call, and a caller-supplied `bytearray` is overwritten with zeros best-effort
+immediately after copying, including on defined failure paths. Original
+`str` and `bytes` objects are immutable and cannot be wiped by the binding;
+pass a `bytearray` you control if you need wipeable input. No total
+zeroization and no single-physical-copy guarantee is claimed: CPython and
+core internals may hold copies outside the extractor's control. Future APIs
+that return key material will document explicit ownership and clearing
+requirements.
