@@ -69,20 +69,164 @@ function generatePassword() {
   return { password: chars.join(""), alphabetSize: alphabet.length, length };
 }
 
-for (const tab of document.querySelectorAll(".tab")) {
-  tab.addEventListener("click", () => {
-    document.querySelectorAll(".tab").forEach((item) => {
-      const active = item === tab;
-      item.classList.toggle("active", active);
-      item.setAttribute("aria-selected", String(active));
-    });
-    document.querySelectorAll(".lab-panel").forEach((panel) => {
-      const active = panel.id === `panel-${tab.dataset.panel}`;
-      panel.hidden = !active;
-      panel.classList.toggle("hidden", !active);
-    });
+const tabs = [...document.querySelectorAll(".tab")];
+function activateTab(tab) {
+  for (const item of tabs) {
+    const active = item === tab;
+    item.classList.toggle("active", active);
+    item.setAttribute("aria-selected", String(active));
+    item.tabIndex = active ? 0 : -1;
+    const panel = $(item.getAttribute("aria-controls"));
+    panel.hidden = !active;
+    panel.classList.toggle("hidden", !active);
+  }
+}
+for (const [index, tab] of tabs.entries()) {
+  tab.addEventListener("click", () => activateTab(tab));
+  tab.addEventListener("keydown", (event) => {
+    const next = {
+      ArrowLeft: (index + tabs.length - 1) % tabs.length,
+      ArrowRight: (index + 1) % tabs.length,
+      Home: 0,
+      End: tabs.length - 1
+    }[event.key];
+    if (next === undefined) return;
+    event.preventDefault();
+    activateTab(tabs[next]);
+    tabs[next].focus();
   });
 }
+$("try-file-encryption").addEventListener("click", () => {
+  const tab = $("tab-file");
+  activateTab(tab);
+  requestAnimationFrame(() => tab.focus({ preventScroll: true }));
+});
+
+const FILE_CONTEXT = "nexus-q-playground-file-v1";
+const FILE_LIMIT = 16 * 1024 * 1024;
+const fileDrop = $("file-drop");
+const fileInput = $("file-input");
+let selectedFile = null;
+let filePair = null;
+let fileArtifact = null;
+let originalName = "";
+let fileBusy = false;
+
+function updateFileControls() {
+  const ready = Boolean(wasm) && !fileBusy;
+  enable("file-input", ready);
+  enable("file-sample", ready);
+  enable("file-seal", ready && Boolean(selectedFile));
+  enable("file-open", ready && Boolean(fileArtifact));
+  enable("file-clear", ready && Boolean(selectedFile || fileArtifact));
+}
+function clearFileDownload(id) {
+  const link = $(id);
+  if (link.hasAttribute("href")) URL.revokeObjectURL(link.href);
+  link.removeAttribute("href");
+  link.hidden = true;
+}
+function setFileDownload(id, bytes, name) {
+  clearFileDownload(id);
+  const link = $(id);
+  link.href = URL.createObjectURL(new Blob([bytes], { type: "application/octet-stream" }));
+  link.download = name;
+  link.hidden = false;
+}
+function clearFileState() {
+  clearFileDownload("file-download-sealed");
+  clearFileDownload("file-download-opened");
+  filePair?.free();
+  filePair = null;
+  fileArtifact = null;
+  selectedFile = null;
+  originalName = "";
+  $("file-details").textContent = "No file selected.";
+}
+function selectFile(files) {
+  if (!wasm || fileBusy || !files.length) return;
+  if (files.length !== 1 || files[0].size > FILE_LIMIT) {
+    setStatus("file-result", "Choose one regular file up to 16 MiB. The current selection has not changed.", "error");
+    return;
+  }
+  clearFileState();
+  selectedFile = files[0];
+  originalName = selectedFile.name;
+  $("file-details").textContent = `${originalName} · ${selectedFile.size.toLocaleString("en")} bytes`;
+  setStatus("file-result", "File selected. Encrypt it locally to try Sealed v1.");
+  updateFileControls();
+}
+fileInput.addEventListener("change", () => {
+  selectFile(fileInput.files);
+  fileInput.value = "";
+});
+$("file-sample").addEventListener("click", () => {
+  selectFile([new File(["NEXUS-Q Playground: this sample stays in your browser.\n"], "nexus-q-sample.txt")]);
+});
+fileDrop.addEventListener("dragover", (event) => {
+  if (!event.dataTransfer.types.includes("Files")) return;
+  event.preventDefault();
+  event.dataTransfer.dropEffect = wasm && !fileBusy ? "copy" : "none";
+  fileDrop.toggleAttribute("data-dragging", Boolean(wasm) && !fileBusy);
+});
+fileDrop.addEventListener("dragleave", (event) => {
+  if (!fileDrop.contains(event.relatedTarget)) fileDrop.removeAttribute("data-dragging");
+});
+fileDrop.addEventListener("drop", (event) => {
+  event.preventDefault();
+  fileDrop.removeAttribute("data-dragging");
+  const items = [...event.dataTransfer.items];
+  if (items.some((item) => item.webkitGetAsEntry?.()?.isDirectory)) {
+    if (wasm && !fileBusy) setStatus("file-result", "Choose one file, not a folder.", "error");
+    return;
+  }
+  selectFile(event.dataTransfer.files);
+});
+$("file-clear").addEventListener("click", () => {
+  clearFileState();
+  updateFileControls();
+  setStatus("file-result", "File and session key cleared. Choose a new test file.");
+});
+$("file-seal").addEventListener("click", async () => {
+  if (!wasm || !selectedFile || fileBusy) return;
+  fileBusy = true;
+  updateFileControls();
+  setStatus("file-result", "Reading and encrypting locally…");
+  let plaintext;
+  let pair;
+  try {
+    plaintext = new Uint8Array(await selectedFile.arrayBuffer());
+    pair = wasm.WasmSealedRecipientKeyPair.generate();
+    const artifact = wasm.sealed_seal(pair.public_key(), FILE_CONTEXT, plaintext);
+    setFileDownload("file-download-sealed", artifact, "nexus-q-demo.sealed");
+    fileArtifact = artifact;
+    filePair = pair;
+    pair = null;
+    selectedFile = null;
+    setStatus("file-result", `Encrypted locally · ${artifact.length.toLocaleString("en")} bytes. Open it before leaving this page.`, "success");
+  } catch {
+    setStatus("file-result", "Could not encrypt this file. No encrypted output was created. Try the sample file or choose another file.", "error");
+  } finally {
+    plaintext?.fill(0);
+    pair?.free();
+    fileBusy = false;
+    updateFileControls();
+  }
+});
+$("file-open").addEventListener("click", () => {
+  if (!filePair || !fileArtifact) return;
+  let plaintext;
+  try {
+    plaintext = filePair.open(FILE_CONTEXT, fileArtifact);
+    setFileDownload("file-download-opened", plaintext, originalName);
+    setStatus("file-result", `Opened locally · ${plaintext.length.toLocaleString("en")} bytes recovered.`, "success");
+  } catch {
+    clearFileDownload("file-download-opened");
+    setStatus("file-result", "Could not open the encrypted file with this session key. No download was created.", "error");
+  } finally {
+    plaintext?.fill(0);
+  }
+});
 
 $("sign-message").addEventListener("input", (event) => {
   $("message-length").textContent = `${encoder.encode(event.target.value).length} / 4096 bytes`;
@@ -253,11 +397,14 @@ async function initializeWasm() {
     $("engine-message").textContent = "Sealed v1 hybrid encryption and ML-DSA-65 operations are available locally in this browser.";
     $("engine-tag").textContent = "READY · WASM";
     ["generate-sign-key", "generate-sealed-key"].forEach((id) => enable(id));
+    updateFileControls();
+    setStatus("file-result", "Choose a test file or use the sample to begin.");
   } catch (error) {
     strip.classList.add("error");
     $("engine-title").textContent = "WASM engine not built for this local preview yet";
     $("engine-message").textContent = "The interface is ready, but the compiled browser module is missing. Run scripts/build-playground-wasm.sh to generate it; password generation and learning challenges still work.";
     $("engine-tag").textContent = "BUILD REQUIRED";
+    setStatus("file-result", "File encryption is unavailable because the local WASM engine could not load.", "error");
     console.info("NEXUS-Q WASM module unavailable:", error);
   }
 }

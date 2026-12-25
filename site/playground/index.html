@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>Try ML-KEM-768 &amp; ML-DSA-65 in Your Browser | NEXUS-Q Playground</title>
-  <meta name="description" content="Experiment with post-quantum cryptography in your browser. Seal messages with Sealed v1 hybrid encryption, generate ML-DSA-65 signatures, learn PQC and create strong random passwords.">
+  <meta name="description" content="Experiment with post-quantum cryptography in your browser. Seal files and messages with Sealed v1 hybrid encryption, generate ML-DSA-65 signatures, learn PQC and create strong random passwords.">
   <meta name="robots" content="index,follow,max-image-preview:large">
   <link rel="canonical" href="https://nexus-q.link/playground">
   <meta property="og:type" content="website">
@@ -42,8 +42,8 @@
       <div class="hero-copy">
         <p class="eyebrow"><span class="pulse"></span> BROWSER-BASED CRYPTOGRAPHY LAB</p>
         <h1>Explore the<br><em>post-quantum</em><br>frontier.</h1>
-        <p class="hero-lead">A hands-on laboratory powered by the NEXUS-Q Rust engine compiled to WebAssembly. Generate keys, seal and open messages, sign and verify, and understand how post-quantum cryptography works.</p>
-        <div class="hero-actions"><a class="button gold" href="#lab">Open crypto lab <span>↓</span></a><a class="button ghost" href="#learn">Start learning</a></div>
+        <p class="hero-lead">A hands-on laboratory powered by the NEXUS-Q Rust engine compiled to WebAssembly. Generate keys, seal and open files and messages, sign and verify, and understand how post-quantum cryptography works.</p>
+        <div class="hero-actions"><a class="button gold" id="try-file-encryption" href="#lab">Try file encryption <span aria-hidden="true">↓</span></a><a class="button ghost" href="#learn">Start learning</a></div>
         <div class="hero-meta"><span><b>Sealed v1</b> Hybrid encryption</span><span><b>ML-DSA-65</b> Digital signatures</span><span><b>WASM</b> Local execution</span></div>
       </div>
       <div class="hero-visual" aria-hidden="true">
@@ -59,13 +59,40 @@
     <section class="section wrap" id="lab">
       <div class="section-heading"><div><p class="eyebrow">01 / INTERACTIVE LAB</p><h2>Work with real <em>cryptography.</em></h2></div><p>These tools call the NEXUS-Q Rust cryptographic core through WebAssembly. Private key objects remain inside WASM memory and are not exported by this interface.</p></div>
       <div class="tabs" role="tablist" aria-label="Cryptography tools">
-        <button class="tab active" role="tab" aria-selected="true" aria-controls="panel-sign" id="tab-sign" data-panel="sign">01 <span>Signatures</span></button>
-        <button class="tab" role="tab" aria-selected="false" aria-controls="panel-sealed" id="tab-sealed" data-panel="sealed">02 <span>Sealed encryption</span></button>
-        <button class="tab" role="tab" aria-selected="false" aria-controls="panel-password" id="tab-password" data-panel="password">03 <span>Password generator</span></button>
+        <button class="tab active" role="tab" aria-selected="true" aria-controls="panel-file" id="tab-file">01 <span>File encryption</span></button>
+        <button class="tab" role="tab" aria-selected="false" aria-controls="panel-sign" id="tab-sign" tabindex="-1">02 <span>Signatures</span></button>
+        <button class="tab" role="tab" aria-selected="false" aria-controls="panel-sealed" id="tab-sealed" tabindex="-1">03 <span>Sealed encryption</span></button>
+        <button class="tab" role="tab" aria-selected="false" aria-controls="panel-password" id="tab-password" tabindex="-1">04 <span>Password generator</span></button>
       </div>
 
-      <section class="lab-panel" id="panel-sign" role="tabpanel" aria-labelledby="tab-sign">
-        <div class="panel-intro"><div class="number">A</div><div><h3>ML-DSA-65 signature lab</h3><p>Generate a signing key pair, sign a message and verify the detached signature. ML-DSA is standardized in FIPS 204.</p></div><span class="algorithm">FIPS 204</span></div>
+      <section class="lab-panel" id="panel-file" role="tabpanel" aria-labelledby="tab-file">
+        <div class="panel-intro"><div class="number">A</div><div><h3>Encrypt a file in your browser</h3><p>Try Sealed v1 hybrid encryption on a sample file. The NEXUS-Q WebAssembly package reads and encrypts the file locally. It does not upload the file, its name, or the encrypted result.</p></div><span class="algorithm">SEALED V1</span></div>
+        <div class="lab-grid">
+          <div class="control-card">
+            <div class="file-drop" id="file-drop">
+              <p class="file-drop-title">Drop a test file here</p>
+              <input type="file" id="file-input" aria-describedby="file-limit" disabled>
+              <label class="button outline" for="file-input">Choose a test file</label>
+              <p id="file-limit">One file, up to 16 MiB.</p>
+            </div>
+            <button type="button" class="button outline full" id="file-sample" disabled>Use a sample file</button>
+            <button type="button" class="button gold full" id="file-seal" disabled>Encrypt file locally</button>
+          </div>
+          <div class="result-card">
+            <div class="result-head"><h4>File output</h4><span class="live-label">LOCAL SESSION</span></div>
+            <div class="file-details" id="file-details">No file selected.</div>
+            <div class="result-status" id="file-result" role="status">Waiting for the local encryption engine.</div>
+            <a class="button outline full" id="file-download-sealed" download="nexus-q-demo.sealed" hidden>Download encrypted file</a>
+            <button type="button" class="button outline full" id="file-open" disabled>Open with this session key</button>
+            <a class="button outline full" id="file-download-opened" hidden>Download recovered file</a>
+            <button type="button" class="text-button file-clear" id="file-clear" disabled>Clear file and session key</button>
+          </div>
+        </div>
+        <p class="panel-note warning"><strong>Demo only: use non-sensitive files.</strong> The private key is not exported. Refreshing or closing this page, clearing the demo, or choosing another file discards the key. The encrypted download won't be recoverable after that. Keep your original file.</p>
+      </section>
+
+      <section class="lab-panel hidden" id="panel-sign" role="tabpanel" aria-labelledby="tab-sign" hidden>
+        <div class="panel-intro"><div class="number">B</div><div><h3>ML-DSA-65 signature lab</h3><p>Generate a signing key pair, sign a message and verify the detached signature. ML-DSA is standardized in FIPS 204.</p></div><span class="algorithm">FIPS 204</span></div>
         <div class="lab-grid">
           <div class="control-card"><label>Message to sign</label><textarea id="sign-message" rows="4" maxlength="4096">NEXUS-Q: exploring post-quantum cryptography in the browser.</textarea><div class="field-foot"><span>UTF-8 message</span><span id="message-length">64 / 4096</span></div><button class="button gold full" id="generate-sign-key" disabled>Generate ML-DSA-65 key pair</button><div class="key-summary" id="sign-key-state"><span class="mini-dot"></span>No key pair generated in this session</div><button class="button outline full" id="sign-message-btn" disabled>Sign message</button><button class="button outline full" id="verify-signature-btn" disabled>Verify signature</button><button class="button outline full" id="tamper-signature-btn" disabled>Tamper one byte of the signature</button></div>
           <div class="result-card"><div class="result-head"><h4>Operation output</h4><span class="live-label">LOCAL SESSION</span></div><div class="result-block"><label>Public key</label><pre id="sign-public-key">Generate a key pair to display the public key.</pre><button class="copy-btn" data-copy="sign-public-key" disabled>Copy</button></div><div class="result-block"><label>Detached signature</label><pre id="sign-signature">Your signature will appear here.</pre><button class="copy-btn" data-copy="sign-signature" disabled>Copy</button></div><div class="result-status" id="sign-result" aria-live="polite">Waiting for key generation.</div></div>
@@ -74,7 +101,7 @@
       </section>
 
       <section class="lab-panel hidden" id="panel-sealed" role="tabpanel" aria-labelledby="tab-sealed" hidden>
-        <div class="panel-intro"><div class="number">B</div><div><h3>Sealed v1 hybrid encryption</h3><p>Seal a message to a recipient public key and open it with the matching private key. Suite <code>0x0001</code> combines X-Wing (ML-KEM-768 + X25519, FIPS 203) with HKDF-SHA256 and AES-256-GCM. The shared secret and AEAD key never leave WASM.</p></div><span class="algorithm">X-WING · SUITE 0x0001</span></div>
+        <div class="panel-intro"><div class="number">C</div><div><h3>Sealed v1 hybrid encryption</h3><p>Seal a message to a recipient public key and open it with the matching private key. Suite <code>0x0001</code> combines X-Wing (ML-KEM-768 + X25519, FIPS 203) with HKDF-SHA256 and AES-256-GCM. The shared secret and AEAD key never leave WASM.</p></div><span class="algorithm">X-WING · SUITE 0x0001</span></div>
         <div class="lab-grid">
           <div class="control-card"><label for="sealed-context">Context (public, authenticated)</label><input type="text" id="sealed-context" value="playground-demo" maxlength="1024" autocomplete="off"><div class="field-foot"><span>Must match byte-for-byte when opening</span><span>1–1024 bytes UTF-8</span></div><label for="sealed-message">Message to seal</label><textarea id="sealed-message" rows="4" maxlength="4096">Your server. Your keys. Your data.</textarea><button class="button gold full" id="generate-sealed-key" disabled>Generate recipient key pair</button><div class="key-summary" id="sealed-key-state"><span class="mini-dot"></span>No key pair generated in this session</div><button class="button outline full" id="seal-btn" disabled>Seal message</button><button class="button outline full" id="open-btn" disabled>Open sealed artifact</button><button class="button outline full" id="tamper-artifact-btn" disabled>Tamper one byte of the artifact</button></div>
           <div class="result-card"><div class="result-head"><h4>Sealed output</h4><span class="live-label">LOCAL SESSION</span></div><div class="result-block"><label>Recipient public key (1216 bytes)</label><pre id="sealed-public-key">Generate a key pair to display the public key.</pre><button class="copy-btn" data-copy="sealed-public-key" disabled>Copy</button></div><div class="result-block"><label>Sealed artifact</label><pre id="sealed-artifact">Seal a message to generate the artifact.</pre><button class="copy-btn" data-copy="sealed-artifact" disabled>Copy</button></div><div class="result-block"><label>Opened message</label><pre id="sealed-opened">Open the artifact to recover the message.</pre></div><div class="result-status" id="sealed-result" aria-live="polite">Waiting for key generation.</div></div>
@@ -83,7 +110,7 @@
       </section>
 
       <section class="lab-panel hidden" id="panel-password" role="tabpanel" aria-labelledby="tab-password" hidden>
-        <div class="panel-intro"><div class="number">C</div><div><h3>Secure random password generator</h3><p>Create strong random passwords using the browser's Web Crypto API. This is a CSPRNG-based password tool, not a post-quantum cryptographic algorithm.</p></div><span class="algorithm">WEB CRYPTO</span></div>
+        <div class="panel-intro"><div class="number">D</div><div><h3>Secure random password generator</h3><p>Create strong random passwords using the browser's Web Crypto API. This is a CSPRNG-based password tool, not a post-quantum cryptographic algorithm.</p></div><span class="algorithm">WEB CRYPTO</span></div>
         <div class="password-layout"><div class="control-card"><label for="password-length">Password length <strong id="password-length-value">32</strong></label><input id="password-length" type="range" min="16" max="96" value="32"><div class="range-labels"><span>16 characters</span><span>96 characters</span></div><div class="checks"><label><input type="checkbox" id="pw-upper" checked> Uppercase letters</label><label><input type="checkbox" id="pw-lower" checked> Lowercase letters</label><label><input type="checkbox" id="pw-numbers" checked> Numbers</label><label><input type="checkbox" id="pw-symbols" checked> Symbols</label></div><button class="button gold full" id="generate-password">Generate secure password</button></div><div class="result-card password-result"><div class="result-head"><h4>Your random password</h4><span class="live-label">CRYPTO.GETRANDOMVALUES</span></div><output id="password-output">Click generate to create a password.</output><div class="password-actions"><button class="button outline" id="copy-password" disabled>Copy password</button><span id="password-entropy">—</span></div><p class="panel-note">Generated locally using <code>crypto.getRandomValues()</code> with rejection sampling to avoid modulo bias. This page does not store or transmit generated passwords.</p></div></div>
       </section>
     </section>
@@ -100,7 +127,7 @@
 
     <section class="vault-section" id="vault"><div class="wrap vault-inner"><div><p class="eyebrow">04 / IN DEVELOPMENT</p><h2>Your future <em>Vault.</em></h2><p>A secure web Vault experience is on the roadmap. It is not available in this Playground preview: no account creation, cloud key storage or secret synchronization is enabled.</p></div><div class="vault-badge"><span class="vault-lock">⌑</span><strong>COMING SOON</strong><small>NO ACCOUNTS · NO KEY CUSTODY</small></div></div></section>
 
-    <section class="disclaimer wrap"><strong>Security and scope notice</strong><p>This Playground is an educational proof of concept, not an independently audited product or a production key-management service. Cryptographic code runs locally in the browser when the WASM module is available. Do not enter real secrets, production keys or sensitive messages. NEXUS-Q does not claim certification or independent security audit from this demonstration. The lab runs the provenance-verified WebAssembly package committed in this repository (<code>site/playground/pkg/</code>), which exposes the same API as the published <code>@nexusq/wasm@0.1.0</code> npm package; no CDN is used and no message, key or cryptographic content is sent to analytics.</p></section>
+    <section class="disclaimer wrap"><strong>Security and scope notice</strong><p>This Playground is an educational proof of concept, not an independently audited product or a production key-management service. Cryptographic code runs locally in the browser when the WASM module is available. Do not enter real secrets, production keys or sensitive files or messages. NEXUS-Q does not claim certification or independent security audit from this demonstration. The lab runs the provenance-verified WebAssembly package committed in this repository (<code>site/playground/pkg/</code>), which exposes the same API as the published <code>@nexusq/wasm@0.1.0</code> npm package; no CDN is used and no message, key or cryptographic content is sent to analytics.</p></section>
   </main>
   <footer class="wrap"><a class="brand" href="/"><img src="/nexus-q-logo-64.webp" alt="" width="28" height="28"><span>NEXUS-Q</span></a><span>Open source · MIT OR Apache-2.0</span><div><a href="/rust-post-quantum-cryptography">Rust PQC engine</a><a href="/benchmarks">Benchmarks</a><a href="/apps/sign">Sign documents locally</a><a href="/apps/password">Local-first Password</a><a href="https://github.com/lecodev-26/nexus-q" target="_blank" rel="noopener">GitHub</a><a href="/legal">Legal</a><a href="/privacy">Privacy</a><a href="/">Main site</a></div></footer>
   <script type="module" src="/playground/playground.js"></script>

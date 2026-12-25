@@ -108,6 +108,24 @@ opened unless the application has a separately reviewed key-lifecycle
 design. Do not invent one by storing JavaScript copies of secrets; the
 Sealed v1 private key is deliberately not exposed.
 
+### Playground file demo
+
+The **File encryption** tab uses the committed package and the public context
+`nexus-q-playground-file-v1`. It passes raw file bytes to `sealed_seal` (up to
+16 MiB) and offers the raw Sealed v1 artifact as a browser download. The file
+name is not passed into Sealed v1. This is a session-only round trip: the
+matching private key stays in a WASM object and is freed when the demo is
+cleared or another file is selected. Do not use the encrypted download as a
+backup. No network or storage API is used by the demo for the file or key.
+
+To check it locally, run `python3 -m http.server --directory site 8000`, open
+`http://localhost:8000/playground/`, and wait for the WASM engine to be ready.
+Then set the browser to Offline in DevTools. Choose or drop a non-sensitive
+binary file, encrypt it, and download the encrypted result. Select **Open with
+this session key**, download the recovered file, and compare it byte-for-byte
+with the original. Check that a 16 MiB file succeeds, a larger file is
+rejected, and clearing or reloading the demo removes its download links.
+
 ## Sealed v1 contract
 
 Sealed v1 is suite `0x0001`: X-Wing (ML-KEM-768 || X25519) +

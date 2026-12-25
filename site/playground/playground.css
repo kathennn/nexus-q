@@ -5,3 +5,15 @@
 
 .control-card input[type=text]{width:100%;border:1px solid var(--line);border-radius:4px;background:#15171a;color:var(--text);padding:12px;font:12px/1.6 "JetBrains Mono",monospace;margin-bottom:4px}
 .control-card label[for=sealed-message]{display:block;font:10px "JetBrains Mono",monospace;color:var(--gold);letter-spacing:.12em;text-transform:uppercase;margin:14px 0 9px}
+
+.file-drop{position:relative;padding:16px;border:1px dashed #8f7336;border-radius:5px;background:#d9b96a08}
+.file-drop[data-dragging]{border-color:var(--gold2);background:#d9b96a1a}
+.file-drop p{margin:8px 0 0;color:var(--muted);font-size:11px}
+.file-drop .file-drop-title{margin:0 0 10px;color:var(--gold2);font-size:13px;font-weight:700}
+.file-drop input{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+.file-drop input:focus-visible + label{outline:2px solid var(--gold2);outline-offset:3px}
+.file-drop input:disabled + label{opacity:.42;cursor:not-allowed}
+.file-details{color:var(--text);font:12px/1.6 "JetBrains Mono",monospace;overflow-wrap:anywhere}
+#panel-file .button[hidden]{display:none}
+.file-clear{margin-top:14px;padding:4px 0}
+.file-clear:disabled{color:var(--muted);opacity:.55;cursor:not-allowed}
