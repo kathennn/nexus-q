@@ -157,9 +157,8 @@ impl Vault {
                     .to_owned(),
             ),
         };
-        let vault =
-            nexusq_core::vault::Vault::create(path, password.as_slice(), label)
-                .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let vault = nexusq_core::vault::Vault::create(path, password.as_slice(), label)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
         Ok(Self {
             path: vault.path().display().to_string(),
             format_version: vault.header().version,
