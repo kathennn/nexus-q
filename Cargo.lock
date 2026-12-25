@@ -1991,6 +1991,7 @@ dependencies = [
  "nexusq-core",
  "pyo3",
  "tempfile",
+ "zeroize",
 ]
 
 [[package]]

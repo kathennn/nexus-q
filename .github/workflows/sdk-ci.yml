@@ -282,6 +282,68 @@ jobs:
           assert info['native_available'] is False, info
           print(info)
           PY
+      - name: Smoke test A4 password extractor canaries
+        run: |
+          .venv-clean/bin/python - <<'PY'
+          import os, tempfile
+          import nexusq
+
+          # Canaries prove non-exposure via errors/repr and wipe
+          # observation of bytearray input; they are not proof of
+          # physical zeroization. str/bytes originals cannot be
+          # wiped by the binding (documented contract limit).
+          CANARY = "canary-password-337-do-not-leak"
+          tmp = tempfile.mkdtemp()
+
+          def path(name):
+              return os.path.join(tmp, name)
+
+          # str and bytes still work.
+          v = nexusq.Vault.create(path("str.nqv"), CANARY)
+          assert CANARY not in repr(v), repr(v)
+          v = nexusq.Vault.create(path("bytes.nqv"), CANARY.encode())
+          assert CANARY not in repr(v), repr(v)
+
+          # bytearray is wiped after success.
+          buf = bytearray(CANARY.encode())
+          v = nexusq.Vault.create(path("bytearray.nqv"), buf, "label")
+          assert bytes(buf) == bytes(len(CANARY)), "bytearray not wiped"
+          assert CANARY not in repr(v), repr(v)
+
+          # bytearray stays wiped after a core failure (file exists).
+          buf = bytearray(CANARY.encode())
+          try:
+              nexusq.Vault.create(path("bytearray.nqv"), buf)
+              raise AssertionError("expected failure for existing vault")
+          except Exception as exc:
+              assert CANARY not in str(exc), str(exc)
+          assert bytes(buf) == bytes(len(CANARY)), "bytearray not wiped on core failure"
+
+          # bytearray stays wiped after invalid path/label validation.
+          for bad_args in [(123, None), (path("x.nqv"), 123)]:
+              buf = bytearray(CANARY.encode())
+              try:
+                  nexusq.Vault.create(bad_args[0], buf, bad_args[1])
+                  raise AssertionError("expected validation failure")
+              except Exception as exc:
+                  assert CANARY not in str(exc), str(exc)
+              assert bytes(buf) == bytes(len(CANARY)), "bytearray not wiped on validation failure"
+
+          # Invalid password types and unencodable str: sanitized errors.
+          for bad in [123, None, [CANARY], memoryview(CANARY.encode())]:
+              try:
+                  nexusq.Vault.create(path("bad.nqv"), bad)
+                  raise AssertionError(f"expected failure for {type(bad)}")
+              except Exception as exc:
+                  assert CANARY not in str(exc), str(exc)
+          try:
+              nexusq.Vault.create(path("bad.nqv"), "\ud800" + CANARY)
+              raise AssertionError("expected failure for lone surrogate")
+          except Exception as exc:
+              assert CANARY not in str(exc), str(exc)
+
+          print("A4 extractor canaries ok")
+          PY
       - name: Test Python binding crate
         run: cargo test -p nexusq-py --locked
 
