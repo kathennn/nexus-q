@@ -81,12 +81,11 @@ fn extract_password(password: &Bound<'_, PyAny>) -> PyResult<Zeroizing<Vec<u8>>>
         )));
     }
     if let Ok(bytearray) = password.cast::<PyByteArray>() {
-        // Safety: the GIL is held for the whole extraction and no
+        // SAFETY: the GIL is held for the whole extraction and no
         // Python code runs while the buffer is borrowed — the copy
         // and the wipe complete before returning to the interpreter.
         // Concurrent mutation of a shared `bytearray` from another
-        // thread during the call is caller error, as documented in
-        // the secret-crossing contract.
+        // thread during the call is caller error (see contract).
         let buffer = unsafe { bytearray.as_bytes_mut() };
         return Ok(extract_password_bytes(PasswordInput::Mutable(buffer)));
     }
